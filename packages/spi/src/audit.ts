@@ -3,6 +3,7 @@
  */
 
 import type { DateTime } from './scalars.js';
+import type { BulkUpsertCounts } from './ontology.js';
 
 export interface AuditRecord {
   id: string;
@@ -35,6 +36,22 @@ export interface AuditDetail {
   result?: 'success' | 'denied' | 'error';
   denialReason?: string;
   consentDecision?: 'granted' | 'denied' | 'not_required';
+  /** Summary of one bulk upsert batch. Holds no ids and no property values. */
+  bulk?: BulkAuditSummary;
+}
+
+/** The bulk upsert summary an audit record carries (one record per batch). */
+export interface BulkAuditSummary {
+  tenantId: string;
+  clientId?: string;
+  batchId: string;
+  operationCount: number;
+  objects: BulkUpsertCounts;
+  links: BulkUpsertCounts;
+  objectTypes: string[];
+  linkTypes: string[];
+  tuples: { minted: number; failed: number };
+  errorCodes?: string[];
 }
 
 // ---------------------------------------------------------------------------

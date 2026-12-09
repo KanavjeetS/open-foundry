@@ -5,6 +5,7 @@
  * _tenantId filtering. Soft-delete via _deletedAt field.
  */
 
+import { createHash } from 'node:crypto';
 import type {
   StorageProvider,
   Transaction,
@@ -12,6 +13,9 @@ import type {
   OntologySchema,
   OntologyObject,
   OntologyLink,
+  BulkUpsertCounts,
+  BulkCreatedLink,
+  BulkUpsertOperation,
   FilterExpression,
   FieldPredicate,
   LogicalPredicate,
@@ -46,6 +50,9 @@ import {
   decodeLinkCursor,
   assertCursorOrOffset,
   OpenFoundryError,
+  assertUpsertBatch,
+  assertUpsertOperationShape,
+  bulkOperationError,
 } from '@openfoundry/spi';
 
 // ---------------------------------------------------------------------------
@@ -75,6 +82,37 @@ function isLogicalPredicate(f: FilterExpression): f is LogicalPredicate {
 /** Deep clone a plain object. */
 function clone<T>(obj: T): T {
   return JSON.parse(JSON.stringify(obj)) as T;
+}
+
+/**
+ * Equality key for a value: JSON with object keys sorted, so JSON values that
+ * differ only in key order are equal (as jsonb is on Postgres). Missing and
+ * null are the same.
+ */
+function stableJson(value: unknown): string {
+  const sorted = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(sorted);
+    if (v !== null && typeof v === 'object') {
+      const rec = v as Record<string, unknown>;
+      return Object.fromEntries(Object.keys(rec).sort().map((k) => [k, sorted(rec[k])]));
+    }
+    return v;
+  };
+  return JSON.stringify(sorted(value ?? null));
+}
+
+/** An own property's value, or null when unset. */
+function valueOf(rec: object, name: string): unknown {
+  return Object.hasOwn(rec, name) ? ((rec as Record<string, unknown>)[name] ?? null) : null;
+}
+
+/**
+ * Key of a link upserted without a caller id: `lk:` plus the first 32 hex
+ * characters of sha256(type NUL from NUL to). The Postgres provider computes
+ * the same key; the conformance suite pins the format.
+ */
+function deriveLinkKey(linkType: string, fromId: string, toId: string): string {
+  return `lk:${createHash('sha256').update(`${linkType}\u0000${fromId}\u0000${toId}`).digest('hex').slice(0, 32)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -962,7 +1000,226 @@ export class MemoryStorageProvider implements StorageProvider {
     };
   }
 
+  /**
+   * Atomic bulk upsert. Every operation is checked and staged before any state
+   * changes, so a failure throws with nothing written. The objects of the batch
+   * are live for link endpoints wherever their operation sits.
+   * @internal
+   */
+  _doBulkUpsert(ctx: RequestContext, ops: BulkUpsertOperation[], compareProperty: string | undefined): BulkMutationResult {
+    const schema = this._guardSchema();
+    const declared = (kind: 'object' | 'link', type: string): string[] => {
+      const types: Array<{ name: string; properties?: Array<{ name: string }> }> =
+        kind === 'object' ? (schema?.objectTypes ?? []) : (schema?.linkTypes ?? []);
+      return (types.find((t) => t.name === type)?.properties ?? []).map((p) => p.name);
+    };
+    const ts = now();
+    const objectCounts: BulkUpsertCounts = { created: 0, updated: 0, unchanged: 0 };
+    const linkCounts: BulkUpsertCounts = { created: 0, updated: 0, unchanged: 0 };
+    const createdLinks: BulkCreatedLink[] = [];
+
+    // 1. Shape, declarations and duplicate keys. Nothing is read from state.
+    const seen = new Set<string>();
+    ops.forEach((op, index) => {
+      assertUpsertOperationShape(op, index);
+      let key: string;
+      if (op.type === 'upsertObject') {
+        const def = schema?.objectTypes.find((t) => t.name === op.objectType);
+        if (!def) {
+          throw bulkOperationError(index, 'TYPE_NOT_FOUND', 'not_found', `Object type ${op.objectType} is not declared in the schema`);
+        }
+        const names = declared('object', op.objectType);
+        if (compareProperty !== undefined && !names.includes(compareProperty)) {
+          throw bulkOperationError(index, 'VALIDATION_ERROR', 'validation', `compareProperty is not a declared property of ${op.objectType}`);
+        }
+        for (const name of Object.keys(op.properties)) {
+          if (!names.includes(name)) {
+            throw bulkOperationError(index, 'UNKNOWN_PROPERTY', 'validation', `Object type ${op.objectType} has no property ${name}`);
+          }
+        }
+        key = `o|${op.objectType}:${op.id}`;
+      } else {
+        const def = schema?.linkTypes.find((t) => t.name === op.linkType);
+        if (!def) {
+          throw bulkOperationError(index, 'TYPE_NOT_FOUND', 'not_found', `Link type ${op.linkType} is not declared in the schema`);
+        }
+        const names = declared('link', op.linkType);
+        for (const name of Object.keys(op.properties ?? {})) {
+          if (!names.includes(name)) {
+            throw bulkOperationError(index, 'UNKNOWN_PROPERTY', 'validation', `Link type ${op.linkType} has no property ${name}`);
+          }
+        }
+        key = `l|${op.linkType}:${op.id ?? deriveLinkKey(op.linkType, op.fromId, op.toId)}`;
+      }
+      if (seen.has(key)) {
+        throw bulkOperationError(index, 'VALIDATION_ERROR', 'validation', `Operation ${index} repeats a key already in this batch`);
+      }
+      seen.add(key);
+    });
+
+    // 2. Objects: staged rows, and the set of keys this batch makes live.
+    const batchObjects = new Set<string>();
+    const objectWrites = new Map<string, OntologyObject>();
+    ops.forEach((op, index) => {
+      if (op.type !== 'upsertObject') return;
+      const key = `${op.objectType}:${op.id}`;
+      const existing = this._objects.get(key);
+      if (existing && existing._tenantId !== ctx.tenantId) {
+        throw bulkOperationError(index, 'ID_CONFLICT', 'conflict', `Object ${op.objectType} ${op.id} is already in use`);
+      }
+      const names = declared('object', op.objectType);
+      const incoming = (name: string): unknown => (Object.hasOwn(op.properties, name) ? op.properties[name] ?? null : null);
+      const unchanged =
+        existing !== undefined &&
+        existing._deletedAt === undefined &&
+        (compareProperty !== undefined
+          ? stableJson(valueOf(existing, compareProperty)) === stableJson(incoming(compareProperty))
+          : names.every((n) => stableJson(valueOf(existing, n)) === stableJson(incoming(n))));
+      batchObjects.add(key);
+      if (unchanged) {
+        objectCounts.unchanged++;
+        return;
+      }
+      objectCounts[existing ? 'updated' : 'created']++;
+      const row: OntologyObject = {
+        ...Object.fromEntries(names.map((n) => [n, clone(incoming(n))])),
+        _tenantId: ctx.tenantId,
+        _type: op.objectType,
+        _id: op.id,
+        _version: existing ? existing._version + 1 : 1,
+        _createdAt: existing ? existing._createdAt : ts,
+        _updatedAt: ts,
+      };
+      objectWrites.set(key, row);
+    });
+
+    // 3. Links: endpoints, key conflicts, staged rows.
+    const liveObject = (type: string, id: string): boolean => {
+      const key = `${type}:${id}`;
+      if (batchObjects.has(key)) return true;
+      const obj = this._objects.get(key);
+      return obj !== undefined && obj._tenantId === ctx.tenantId && obj._deletedAt === undefined;
+    };
+    const linkWrites = new Map<string, OntologyLink>();
+    const batchLinks: Array<{ index: number; linkType: string; fullKey: string; fromId: string; toId: string }> = [];
+    const missing: number[] = [];
+    ops.forEach((op, index) => {
+      if (op.type !== 'upsertLink') return;
+      const def = schema?.linkTypes.find((t) => t.name === op.linkType);
+      if (!def) return; // checked in step 1
+      if (!liveObject(def.fromType, op.fromId) || !liveObject(def.toType, op.toId)) {
+        missing.push(index);
+        return;
+      }
+      const linkKey = op.id ?? deriveLinkKey(op.linkType, op.fromId, op.toId);
+      const fullKey = `${op.linkType}:${linkKey}`;
+      const existing = this._links.get(fullKey);
+      if (existing && existing._tenantId !== ctx.tenantId) {
+        throw bulkOperationError(index, 'ID_CONFLICT', 'conflict', `Link ${op.linkType} ${linkKey} is already in use`);
+      }
+      if (existing && (existing._fromId !== op.fromId || existing._toId !== op.toId)) {
+        throw bulkOperationError(index, 'LINK_KEY_CONFLICT', 'conflict', `Link ${op.linkType} ${linkKey} already joins other objects`);
+      }
+      const names = declared('link', op.linkType);
+      // A declared link `id` is the key; the operation cannot set it.
+      const given: Record<string, unknown> = names.includes('id') ? { ...op.properties, id: linkKey } : { ...op.properties };
+      const incoming = (name: string): unknown => (Object.hasOwn(given, name) ? given[name] ?? null : null);
+      const unchanged =
+        existing !== undefined &&
+        existing._deletedAt === undefined &&
+        names.every((n) => stableJson(valueOf(existing, n)) === stableJson(incoming(n)));
+      batchLinks.push({ index, linkType: op.linkType, fullKey, fromId: op.fromId, toId: op.toId });
+      if (unchanged) {
+        linkCounts.unchanged++;
+        return;
+      }
+      if (existing) {
+        linkCounts.updated++;
+      } else {
+        linkCounts.created++;
+        createdLinks.push({ linkType: op.linkType, linkId: linkKey, fromId: op.fromId, toId: op.toId });
+      }
+      const row: OntologyLink = {
+        ...Object.fromEntries(names.map((n) => [n, clone(incoming(n))])),
+        _tenantId: ctx.tenantId,
+        _type: op.linkType,
+        _id: linkKey,
+        _fromType: def.fromType,
+        _fromId: op.fromId,
+        _toType: def.toType,
+        _toId: op.toId,
+        _version: existing ? existing._version + 1 : 1,
+        _createdAt: existing ? existing._createdAt : ts,
+        _updatedAt: ts,
+      };
+      linkWrites.set(fullKey, row);
+    });
+    if (missing.length > 0) {
+      throw bulkOperationError(
+        missing[0]!,
+        'LINK_ENDPOINT_NOT_FOUND',
+        'validation',
+        'A link endpoint does not exist or is soft-deleted',
+        { operationIndexes: missing.slice(0, 20) },
+      );
+    }
+
+    // 4. Cardinality over the final state: the batch's links are all live
+    // after it, and live links it does not touch stay as they are.
+    for (const linkType of new Set(batchLinks.map((l) => l.linkType))) {
+      const cardinality = schema?.linkTypes.find((t) => t.name === linkType)?.cardinality;
+      if (!cardinality || cardinality === 'MANY_TO_MANY') continue;
+      const inBatch = new Set(batchLinks.filter((l) => l.linkType === linkType).map((l) => l.fullKey));
+      const byFrom = new Map<string, number>();
+      const byTo = new Map<string, number>();
+      const bump = (m: Map<string, number>, k: string) => m.set(k, (m.get(k) ?? 0) + 1);
+      for (const [key, link] of this._links) {
+        if (link._type !== linkType || link._tenantId !== ctx.tenantId || link._deletedAt) continue;
+        if (inBatch.has(key)) continue;
+        bump(byFrom, link._fromId);
+        bump(byTo, link._toId);
+      }
+      for (const l of batchLinks) {
+        if (l.linkType !== linkType) continue;
+        bump(byFrom, l.fromId);
+        bump(byTo, l.toId);
+      }
+      for (const l of batchLinks) {
+        if (l.linkType !== linkType) continue;
+        const fromShared = (byFrom.get(l.fromId) ?? 0) > 1;
+        const toShared = (byTo.get(l.toId) ?? 0) > 1;
+        const violated =
+          cardinality === 'ONE_TO_ONE' ? fromShared || toShared
+          : cardinality === 'ONE_TO_MANY' ? toShared
+          : fromShared;
+        if (violated) {
+          throw bulkOperationError(l.index, 'CARDINALITY_VIOLATION', 'conflict', `Cardinality violation: ${linkType} is ${cardinality}`);
+        }
+      }
+    }
+
+    // 5. Every check passed: apply.
+    for (const [key, row] of objectWrites) {
+      this._objects.set(key, row);
+      this._pushVersionHistory(key, row);
+    }
+    for (const [key, row] of linkWrites) this._links.set(key, row);
+
+    return {
+      accepted: ops.length,
+      failed: 0,
+      errors: [],
+      upsert: { objects: objectCounts, links: linkCounts, createdLinks },
+    };
+  }
+
   async bulkMutate(ctx: RequestContext, request: BulkMutationRequest): Promise<BulkMutationResult> {
+    // An atomic batch is an upsert batch: it skips the idempotency cache, which
+    // is safe because a replay finds every row unchanged.
+    if (assertUpsertBatch(request)) {
+      return clone(this._doBulkUpsert(ctx, request.operations as BulkUpsertOperation[], request.compareProperty));
+    }
+
     // Idempotency check — scoped by tenant to prevent cross-tenant cache hits
     const cacheKey = `${ctx.tenantId}:${request.idempotencyKey}`;
     const cached = this._idempotencyCache.get(cacheKey);

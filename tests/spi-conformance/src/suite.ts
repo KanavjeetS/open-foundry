@@ -18,6 +18,7 @@ import { registerMultiTenancyTests } from './categories/multi-tenancy.js';
 import { registerLineageTests } from './categories/lineage.js';
 import { registerAggregationTests } from './categories/aggregation.js';
 import { registerSearchTests } from './categories/search.js';
+import { registerUpsertTests } from './categories/upsert.js';
 
 export type ProviderFactory = () => StorageProvider | Promise<StorageProvider>;
 
@@ -45,4 +46,5 @@ export function runConformanceSuite(
   registerLineageTests(name, factory);
   registerAggregationTests(name, factory);
   registerSearchTests(name, factory);
+  registerUpsertTests(name, factory);
 }

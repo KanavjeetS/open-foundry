@@ -29,6 +29,8 @@ export type {
   BulkOperation,
   BulkMutationResult,
   BulkMutationError,
+  BulkUpsertCounts,
+  BulkCreatedLink,
   ObjectPage,
   LinkPage,
   TraversalResult,
@@ -67,6 +69,7 @@ export type {
   AuditActor,
   AuditOperation,
   AuditDetail,
+  BulkAuditSummary,
   AuditStore,
   AuditFilter,
   AuditQueryOptions,
@@ -101,6 +104,15 @@ export type {
   ObjectSetDefinition,
   ObjectSetStore,
 } from './object-set.js';
+
+// Bulk upsert batch rules shared by storage providers
+export {
+  isUpsertOperation,
+  assertUpsertBatch,
+  assertUpsertOperationShape,
+  bulkOperationError,
+} from './bulk-upsert.js';
+export type { BulkUpsertOperation } from './bulk-upsert.js';
 
 // Keyset cursors for getLinks
 export { encodeLinkCursor, decodeLinkCursor, assertCursorOrOffset } from './link-cursor.js';

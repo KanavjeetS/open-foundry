@@ -99,12 +99,12 @@ function rowToObject(row: Record<string, unknown>): OntologyObject {
 }
 
 /** Build a qualified table name. */
-function tableName(type: string, schema = 'public'): string {
+export function tableName(type: string, schema = 'public'): string {
   return `${pgIdent(schema)}.${pgIdent(snakeCase(type))}`;
 }
 
 /** Build the history table name. */
-function historyTableName(type: string, schema = 'public'): string {
+export function historyTableName(type: string, schema = 'public'): string {
   return `${pgIdent(schema)}.${pgIdent(snakeCase(type) + '_history')}`;
 }
 

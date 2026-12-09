@@ -123,17 +123,68 @@ export interface RequestContext {
 export interface BulkMutationRequest {
   idempotencyKey: string;
   operations: BulkOperation[];
+  /**
+   * An atomic batch commits every operation or none, and holds only upserts.
+   * Upserts are refused unless this is true.
+   */
+  atomic?: boolean;
+  /**
+   * For an atomic batch: a declared property of every object type it upserts.
+   * An object whose stored value of it equals the incoming one is unchanged,
+   * whatever its other properties. Without it, unchanged means every declared
+   * property is equal.
+   */
+  compareProperty?: string;
 }
 
 export type BulkOperation =
   | { type: 'createObject'; objectType: string; properties: Record<string, unknown> }
   | { type: 'updateObject'; objectType: string; id: string; properties: Record<string, unknown> }
-  | { type: 'deleteObject'; objectType: string; id: string; mode: 'soft' | 'hard' };
+  | { type: 'deleteObject'; objectType: string; id: string; mode: 'soft' | 'hard' }
+  /**
+   * Create the object with this id, or replace its declared properties with
+   * these (a declared property not given becomes null). Unchanged objects are
+   * not written and get no version.
+   */
+  | { type: 'upsertObject'; objectType: string; id: string; properties: Record<string, unknown> }
+  /**
+   * Create the link, or replace its declared properties. The key is `id` when
+   * given, otherwise a deterministic key of the link type and endpoints.
+   */
+  | {
+      type: 'upsertLink';
+      linkType: string;
+      fromId: string;
+      toId: string;
+      id?: string;
+      properties?: Record<string, unknown>;
+    };
+
+export interface BulkUpsertCounts {
+  created: number;
+  updated: number;
+  unchanged: number;
+}
+
+/** A link an upsert batch created (not updated, not unchanged). */
+export interface BulkCreatedLink {
+  linkType: string;
+  linkId: string;
+  fromId: string;
+  toId: string;
+}
 
 export interface BulkMutationResult {
   accepted: number;
   failed: number;
   errors: BulkMutationError[];
+  /** Present for an atomic upsert batch. */
+  upsert?: {
+    objects: BulkUpsertCounts;
+    links: BulkUpsertCounts;
+    /** In operation order. */
+    createdLinks: BulkCreatedLink[];
+  };
 }
 
 export interface BulkMutationError {

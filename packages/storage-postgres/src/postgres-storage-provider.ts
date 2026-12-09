@@ -37,10 +37,12 @@ import type {
   SearchQuery,
   SearchResult,
 } from '@openfoundry/spi';
-import { assertObjectType, assertLinkType, assertFilterFields } from '@openfoundry/spi';
+import { assertObjectType, assertLinkType, assertFilterFields, assertUpsertBatch } from '@openfoundry/spi';
+import type { BulkUpsertOperation } from '@openfoundry/spi';
 
 // ─── Module imports ───
 import { createLogger } from '@openfoundry/observability';
+import { bulkUpsert } from './bulk/bulk-upsert.js';
 import { generateDDL } from './schema/index.js';
 import { pgIdent, snakeCase, pgIndexMethod, physicalName, assertDistinctPhysicalNames } from './schema/type-mapping.js';
 import { planColumns, reconcileColumns } from './schema/ddl-reconcile.js';
@@ -66,7 +68,7 @@ import {
   getObjectAtVersion as pgGetObjectAtVersion,
   getObjectAtTime as pgGetObjectAtTime,
 } from './temporal/index.js';
-import { PgTransaction } from './transactions/index.js';
+import { PgTransaction, withTransaction } from './transactions/index.js';
 import { withRetry } from './retry.js';
 
 const logger = createLogger('storage-postgres');
@@ -559,6 +561,15 @@ export class PostgresStorageProvider implements StorageProvider {
   }
 
   async bulkMutate(ctx: RequestContext, request: BulkMutationRequest): Promise<BulkMutationResult> {
+    // An atomic batch is an upsert batch: one transaction, no idempotency cache
+    // (a replay finds every row unchanged).
+    if (assertUpsertBatch(request)) {
+      const declared: OntologySchema = this._guardSchema() ?? { version: 0, objectTypes: [], linkTypes: [] };
+      return withTransaction(this._pool, undefined, (q) =>
+        bulkUpsert(q, ctx, declared, request.operations as BulkUpsertOperation[], this._dataSchema, request.compareProperty),
+      );
+    }
+
     // Idempotency check — scoped by tenant to prevent cross-tenant cache hits
     const cacheKey = `${ctx.tenantId}:${request.idempotencyKey}`;
     const cached = this._idempotencyCache.get(cacheKey);

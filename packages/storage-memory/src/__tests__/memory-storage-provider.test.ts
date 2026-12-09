@@ -5,6 +5,7 @@ import type {
   OntologySchema,
   FilterExpression,
   BulkMutationRequest,
+  BulkOperation,
 } from '@openfoundry/spi';
 
 // ---------------------------------------------------------------------------
@@ -792,6 +793,395 @@ describe('MemoryStorageProvider', () => {
       expect(result.failed).toBe(1);
       expect(result.errors).toHaveLength(1);
       expect(result.errors[0]!.operationIndex).toBe(1);
+    });
+  });
+
+  // ─── Bulk upsert (atomic, full-state replace) ───
+
+  describe('bulk upsert', () => {
+    // Its own schema (version 2), applied after the file's version 1.
+    const upsertSchema: OntologySchema = {
+      version: 2,
+      objectTypes: [
+        {
+          name: 'Invoice',
+          properties: [
+            { name: 'amountEur', type: 'Float' },
+            { name: 'status', type: 'String' },
+            { name: 'ontHash', type: 'String' },
+            { name: 'loadedAt', type: 'String' },
+            { name: 'meta', type: 'JSON' },
+          ],
+        },
+        { name: 'Supplier', properties: [{ name: 'name', type: 'String', required: true }] },
+      ],
+      linkTypes: [
+        {
+          name: 'BilledBy',
+          fromType: 'Invoice',
+          toType: 'Supplier',
+          cardinality: 'MANY_TO_ONE',
+          properties: [
+            { name: 'id', type: 'ID', required: true },
+            { name: 'note', type: 'String' },
+          ],
+        },
+        {
+          name: 'Tagged',
+          fromType: 'Invoice',
+          toType: 'Supplier',
+          cardinality: 'MANY_TO_MANY',
+          properties: [{ name: 'id', type: 'ID', required: true }],
+        },
+      ],
+    };
+
+    let batchSeq = 0;
+    const obj = (
+      id: string,
+      properties: Record<string, unknown>,
+      objectType = 'Invoice',
+    ): BulkOperation => ({ type: 'upsertObject', objectType, id, properties });
+    const link = (
+      linkType: string,
+      fromId: string,
+      toId: string,
+      extra: { id?: string; properties?: Record<string, unknown> } = {},
+    ): BulkOperation => ({ type: 'upsertLink', linkType, fromId, toId, ...extra });
+    const batch = (
+      operations: BulkOperation[],
+      extra: Partial<BulkMutationRequest> = {},
+    ): BulkMutationRequest => ({
+      idempotencyKey: `upsert-${++batchSeq}`,
+      atomic: true,
+      operations,
+      ...extra,
+    });
+    const countObjects = async (type: string, ctx: RequestContext = tenantA): Promise<number> =>
+      (
+        await provider.queryObjects(
+          ctx,
+          type,
+          { field: '_id', operator: 'neq', value: 'no-such-id' },
+          { includeDeleted: true },
+        )
+      ).totalCount;
+
+    beforeEach(async () => {
+      await provider.applySchema(tenantA, upsertSchema);
+    });
+
+    // S1
+    it('keeps the caller id and creates the object at version 1', async () => {
+      const result = await provider.bulkMutate(
+        tenantA,
+        batch([obj('inv:t:1', { amountEur: 10.5, status: 'open' })]),
+      );
+      const stored = await provider.getObject(tenantA, 'Invoice', 'inv:t:1');
+      expect(stored?._id).toBe('inv:t:1');
+      expect(stored?._version).toBe(1);
+      expect(result.upsert?.objects).toEqual({ created: 1, updated: 0, unchanged: 0 });
+    });
+
+    // S2
+    it('a replayed batch is unchanged and writes no version', async () => {
+      const ops = [obj('inv:t:1', { amountEur: 10.5, status: 'open' })];
+      await provider.bulkMutate(tenantA, batch(ops));
+      const replay = await provider.bulkMutate(tenantA, batch(ops));
+      expect(replay.upsert?.objects).toEqual({ created: 0, updated: 0, unchanged: 1 });
+      expect(await countObjects('Invoice')).toBe(1);
+      expect(await provider.getObjectAtVersion(tenantA, 'Invoice', 'inv:t:1', 2)).toBeNull();
+    });
+
+    // S3
+    it('a changed property is a new version', async () => {
+      await provider.bulkMutate(tenantA, batch([obj('inv:t:1', { amountEur: 10.5 })]));
+      const result = await provider.bulkMutate(tenantA, batch([obj('inv:t:1', { amountEur: 11 })]));
+      expect(result.upsert?.objects).toEqual({ created: 0, updated: 1, unchanged: 0 });
+      const stored = await provider.getObject(tenantA, 'Invoice', 'inv:t:1');
+      expect(stored?._version).toBe(2);
+      expect(stored?.amountEur).toBe(11);
+    });
+
+    // S4
+    it('with compareProperty, a change to other properties alone is unchanged', async () => {
+      const opts = { compareProperty: 'ontHash' };
+      await provider.bulkMutate(
+        tenantA,
+        batch([obj('inv:t:1', { ontHash: 'h1', loadedAt: '2026-01-01T00:00:00Z' })], opts),
+      );
+      const result = await provider.bulkMutate(
+        tenantA,
+        batch([obj('inv:t:1', { ontHash: 'h1', loadedAt: '2026-02-01T00:00:00Z' })], opts),
+      );
+      expect(result.upsert?.objects).toEqual({ created: 0, updated: 0, unchanged: 1 });
+      const stored = await provider.getObject(tenantA, 'Invoice', 'inv:t:1');
+      expect(stored?._version).toBe(1);
+      expect(stored?.loadedAt).toBe('2026-01-01T00:00:00Z');
+    });
+
+    it('with compareProperty, a changed compare value is an update', async () => {
+      const opts = { compareProperty: 'ontHash' };
+      await provider.bulkMutate(tenantA, batch([obj('inv:t:1', { ontHash: 'h1' })], opts));
+      const result = await provider.bulkMutate(
+        tenantA,
+        batch([obj('inv:t:1', { ontHash: 'h2' })], opts),
+      );
+      expect(result.upsert?.objects).toEqual({ created: 0, updated: 1, unchanged: 0 });
+    });
+
+    // S5
+    it('a declared property missing from the batch reads back as null', async () => {
+      await provider.bulkMutate(
+        tenantA,
+        batch([obj('inv:t:1', { amountEur: 10.5, status: 'open' })]),
+      );
+      await provider.bulkMutate(tenantA, batch([obj('inv:t:1', { amountEur: 12 })]));
+      const stored = await provider.getObject(tenantA, 'Invoice', 'inv:t:1');
+      expect(stored?.status).toBeNull();
+      expect(stored?.ontHash).toBeNull();
+    });
+
+    it('JSON values equal in content, whatever their key order, are unchanged', async () => {
+      await provider.bulkMutate(
+        tenantA,
+        batch([obj('inv:t:1', { meta: { a: 1, b: { c: 2, d: 3 } } })]),
+      );
+      const result = await provider.bulkMutate(
+        tenantA,
+        batch([obj('inv:t:1', { meta: { b: { d: 3, c: 2 }, a: 1 } })]),
+      );
+      expect(result.upsert?.objects).toEqual({ created: 0, updated: 0, unchanged: 1 });
+    });
+
+    // S6
+    it('a batch with one invalid operation writes none of its operations', async () => {
+      const err = await provider
+        .bulkMutate(
+          tenantA,
+          batch([
+            obj('inv:t:1', { amountEur: 1 }),
+            obj('inv:t:2', { amountEur: 2 }),
+            obj('inv:t:3', { notDeclared: 3 }),
+          ]),
+        )
+        .catch((e: unknown) => e);
+      expect(err).toMatchObject({ code: 'UNKNOWN_PROPERTY', details: { operationIndex: 2 } });
+      expect(await countObjects('Invoice')).toBe(0);
+    });
+
+    // S7
+    it('a duplicate key in one batch is a VALIDATION_ERROR and writes nothing', async () => {
+      await expect(
+        provider.bulkMutate(
+          tenantA,
+          batch([obj('inv:t:1', { amountEur: 1 }), obj('inv:t:1', { amountEur: 2 })]),
+        ),
+      ).rejects.toMatchObject({ code: 'VALIDATION_ERROR', details: { operationIndex: 1 } });
+      expect(await countObjects('Invoice')).toBe(0);
+    });
+
+    // S8
+    it('a link upserted twice is one link, reported as created once', async () => {
+      const ops = [
+        obj('inv:t:1', {}),
+        obj('sup:t:1', { name: 'Supplier A' }, 'Supplier'),
+        link('BilledBy', 'inv:t:1', 'sup:t:1'),
+      ];
+      const first = await provider.bulkMutate(tenantA, batch(ops));
+      const second = await provider.bulkMutate(tenantA, batch(ops));
+      expect(first.upsert?.createdLinks).toHaveLength(1);
+      expect(first.upsert?.createdLinks[0]).toMatchObject({
+        linkType: 'BilledBy',
+        fromId: 'inv:t:1',
+        toId: 'sup:t:1',
+      });
+      expect(second.upsert?.createdLinks).toHaveLength(0);
+      expect(second.upsert?.links).toEqual({ created: 0, updated: 0, unchanged: 1 });
+      expect(
+        (await provider.getLinks(tenantA, 'sup:t:1', 'BilledBy', 'inbound')).items,
+      ).toHaveLength(1);
+    });
+
+    it('a link key is lk: plus 32 hex characters when the caller gives no id', async () => {
+      const result = await provider.bulkMutate(
+        tenantA,
+        batch([
+          obj('inv:t:1', {}),
+          obj('sup:t:1', { name: 'A' }, 'Supplier'),
+          link('Tagged', 'inv:t:1', 'sup:t:1'),
+        ]),
+      );
+      expect(result.upsert?.createdLinks[0]?.linkId).toMatch(/^lk:[0-9a-f]{32}$/);
+    });
+
+    it('a caller link id with different endpoints is LINK_KEY_CONFLICT and writes nothing', async () => {
+      await provider.bulkMutate(
+        tenantA,
+        batch([
+          obj('inv:t:1', {}),
+          obj('sup:a', { name: 'A' }, 'Supplier'),
+          obj('sup:b', { name: 'B' }, 'Supplier'),
+          link('Tagged', 'inv:t:1', 'sup:a', { id: 'tag-1' }),
+        ]),
+      );
+      await expect(
+        provider.bulkMutate(
+          tenantA,
+          batch([obj('inv:t:2', {}), link('Tagged', 'inv:t:2', 'sup:b', { id: 'tag-1' })]),
+        ),
+      ).rejects.toMatchObject({ code: 'LINK_KEY_CONFLICT', details: { operationIndex: 1 } });
+      expect(await countObjects('Invoice')).toBe(1);
+    });
+
+    // S9
+    it('a link may precede its endpoints in the batch', async () => {
+      const result = await provider.bulkMutate(
+        tenantA,
+        batch([
+          link('BilledBy', 'inv:t:1', 'sup:t:1'),
+          obj('inv:t:1', { amountEur: 1 }),
+          obj('sup:t:1', { name: 'A' }, 'Supplier'),
+        ]),
+      );
+      expect(result.upsert?.links.created).toBe(1);
+      expect(result.upsert?.objects.created).toBe(2);
+    });
+
+    // S10
+    it('a link to a missing or soft-deleted endpoint fails the batch', async () => {
+      const gone = await provider.createObject(tenantA, 'Supplier', { name: 'Gone' });
+      await provider.deleteObject(tenantA, 'Supplier', gone._id, 'soft');
+      await expect(
+        provider.bulkMutate(
+          tenantA,
+          batch([obj('inv:t:1', { amountEur: 1 }), link('BilledBy', 'inv:t:1', gone._id)]),
+        ),
+      ).rejects.toMatchObject({ code: 'LINK_ENDPOINT_NOT_FOUND', details: { operationIndex: 1 } });
+      await expect(
+        provider.bulkMutate(tenantA, batch([link('BilledBy', 'inv:t:1', 'sup:missing')])),
+      ).rejects.toMatchObject({ code: 'LINK_ENDPOINT_NOT_FOUND' });
+      expect(await countObjects('Invoice')).toBe(0);
+    });
+
+    // S11
+    it('a second target for a MANY_TO_ONE link fails the batch', async () => {
+      await provider.bulkMutate(
+        tenantA,
+        batch([
+          obj('inv:t:1', { amountEur: 1 }),
+          obj('sup:a', { name: 'A' }, 'Supplier'),
+          link('BilledBy', 'inv:t:1', 'sup:a'),
+        ]),
+      );
+      await expect(
+        provider.bulkMutate(
+          tenantA,
+          batch([obj('sup:b', { name: 'B' }, 'Supplier'), link('BilledBy', 'inv:t:1', 'sup:b')]),
+        ),
+      ).rejects.toMatchObject({ code: 'CARDINALITY_VIOLATION', details: { operationIndex: 1 } });
+      expect(await provider.getObject(tenantA, 'Supplier', 'sup:b')).toBeNull();
+      const links = await provider.getLinks(tenantA, 'inv:t:1', 'BilledBy', 'outbound');
+      expect(links.items.map((l) => l._toId)).toEqual(['sup:a']);
+    });
+
+    // S12
+    it("tenant B's batch never changes tenant A's object", async () => {
+      await provider.bulkMutate(
+        tenantA,
+        batch([obj('inv:shared', { amountEur: 1, status: 'open' })]),
+      );
+      // Memory keys carry no tenant, so B's key is refused rather than written.
+      const err = await provider
+        .bulkMutate(tenantB, batch([obj('inv:shared', { amountEur: 9, status: 'hacked' })]))
+        .catch((e: unknown) => e);
+      expect(err).toMatchObject({ code: 'ID_CONFLICT', category: 'conflict' });
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).not.toContain(tenantA.tenantId);
+      const stored = await provider.getObject(tenantA, 'Invoice', 'inv:shared');
+      expect(stored?.status).toBe('open');
+      expect(stored?._version).toBe(1);
+      expect(await provider.getObject(tenantB, 'Invoice', 'inv:shared')).toBeNull();
+    });
+
+    // S13
+    it('upserts cannot be mixed with other operations, nor run without atomic', async () => {
+      await expect(
+        provider.bulkMutate(
+          tenantA,
+          batch([
+            obj('inv:t:1', { amountEur: 1 }),
+            { type: 'createObject', objectType: 'Invoice', properties: { amountEur: 2 } },
+          ]),
+        ),
+      ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+      await expect(
+        provider.bulkMutate(tenantA, {
+          idempotencyKey: 'upsert-not-atomic',
+          operations: [obj('inv:t:1', { amountEur: 1 })],
+        }),
+      ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+      await expect(
+        provider.bulkMutate(
+          tenantA,
+          batch([{ type: 'createObject', objectType: 'Invoice', properties: { amountEur: 2 } }]),
+        ),
+      ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+      expect(await countObjects('Invoice')).toBe(0);
+    });
+
+    // S14
+    it('a soft-deleted object is revived by an upsert, at the next version', async () => {
+      await provider.bulkMutate(tenantA, batch([obj('inv:t:1', { amountEur: 1 })]));
+      await provider.deleteObject(tenantA, 'Invoice', 'inv:t:1', 'soft');
+      const result = await provider.bulkMutate(tenantA, batch([obj('inv:t:1', { amountEur: 1 })]));
+      expect(result.upsert?.objects).toEqual({ created: 0, updated: 1, unchanged: 0 });
+      const stored = await provider.getObject(tenantA, 'Invoice', 'inv:t:1');
+      expect(stored?._version).toBe(3);
+      expect(stored?._deletedAt).toBeUndefined();
+    });
+
+    // S15
+    it('rejects undeclared and system properties, without echoing their values', async () => {
+      const undeclared = await provider
+        .bulkMutate(tenantA, batch([obj('inv:t:1', { amountEur: 1, notDeclared: 'SECRET-123' })]))
+        .catch((e: unknown) => e);
+      expect(undeclared).toMatchObject({ code: 'UNKNOWN_PROPERTY' });
+      expect((undeclared as Error).message).not.toContain('SECRET-123');
+      await expect(
+        provider.bulkMutate(tenantA, batch([obj('inv:t:1', { _tenantId: tenantB.tenantId })])),
+      ).rejects.toMatchObject({ code: 'PROTECTED_FIELD' });
+      await expect(
+        provider.bulkMutate(
+          tenantA,
+          batch([link('Tagged', 'inv:t:1', 'sup:t:1', { properties: { id: 'x' } })]),
+        ),
+      ).rejects.toMatchObject({ code: 'PROTECTED_FIELD' });
+      expect(await countObjects('Invoice')).toBe(0);
+    });
+
+    it('compareProperty must be declared on the object type', async () => {
+      await expect(
+        provider.bulkMutate(
+          tenantA,
+          batch([obj('inv:t:1', { amountEur: 1 })], { compareProperty: 'nope' }),
+        ),
+      ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+      expect(await countObjects('Invoice')).toBe(0);
+    });
+
+    it('reports accepted operations, and no failures, for a successful batch', async () => {
+      const result = await provider.bulkMutate(
+        tenantA,
+        batch([
+          obj('inv:t:1', {}),
+          obj('sup:t:1', { name: 'A' }, 'Supplier'),
+          link('Tagged', 'inv:t:1', 'sup:t:1'),
+        ]),
+      );
+      expect(result.accepted).toBe(3);
+      expect(result.failed).toBe(0);
+      expect(result.errors).toEqual([]);
     });
   });
 
