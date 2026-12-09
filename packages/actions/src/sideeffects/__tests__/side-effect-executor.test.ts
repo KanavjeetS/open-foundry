@@ -216,7 +216,7 @@ describe('SideEffectExecutor', () => {
       // Both side-effects should have been attempted
       expect(results).toHaveLength(2);
       expect(results[0]!.success).toBe(false); // webhook failed
-      expect(results[1]!.success).toBe(true); // event still executed
+      expect(results[1]!.success).toBe(true);  // event still executed
     });
 
     it('ROLLBACK_ALL: stops after first failure', async () => {

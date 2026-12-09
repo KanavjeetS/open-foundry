@@ -188,7 +188,10 @@ export class SideEffectExecutor implements SideEffectHandler {
   /**
    * Execute a webhook side-effect: HTTP POST with configurable URL, body, retries.
    */
-  async executeWebhook(config: WebhookConfig, context: Record<string, unknown>): Promise<void> {
+  async executeWebhook(
+    config: WebhookConfig,
+    context: Record<string, unknown>,
+  ): Promise<void> {
     // Read at execution time, so the allow-list in force now is the one applied.
     const env = this.config.env ?? process.env;
     const allowlist = parseEnvAllowlist(env[WEBHOOK_ENV_ALLOWLIST_VAR]);
