@@ -69,6 +69,7 @@ import type { OpenFgaClientInterface } from '@openfoundry/security';
 import type { StorageProvider, RequestContext } from '@openfoundry/spi';
 import { createGraphQLServer, buildResolverContext } from './graphql/index.js';
 import { generateRestRoutes, generateOpenApiSpec } from './rest/index.js';
+import { BULK_UPSERT_PATH, mountBulkUpsertRoute, parseBulkConfig } from './rest/bulk-route.js';
 import { readPlatformVersion } from './version.js';
 import { createFhirRouter } from './fhir/index.js';
 import { createCdmRouter } from './cdm/index.js';
@@ -952,7 +953,11 @@ async function main(): Promise<void> {
     app.use(cors());
   }
 
-  app.use(express.json({ limit: '1mb' }));
+  // The bulk upsert route parses its own body after authentication (rest/bulk-route.ts).
+  const jsonBody = express.json({ limit: '1mb' });
+  app.use((req, res, next) =>
+    req.path.replace(/\/+$/, '') === BULK_UPSERT_PATH ? next() : jsonBody(req, res, next),
+  );
 
   // Pre-auth IP-based rate limiter: protects against unauthenticated floods
   // (auth+JWKS work is expensive; this gate runs before identity extraction)
@@ -1111,6 +1116,24 @@ async function main(): Promise<void> {
       },
     }),
   );
+
+  // ── Bulk upsert for connector loads. Mounted only when BULK_UPSERT_CLIENT_IDS is set. ──
+  const bulkCfg = parseBulkConfig(process.env);
+  if (bulkCfg) {
+    mountBulkUpsertRoute(
+      app,
+      {
+        storage,
+        schema,
+        auditWriter: securityAuditWriter,
+        authorizationService,
+        linkTupleMap,
+        rateLimiter,
+      },
+      { authenticator, isDev, cfg: bulkCfg },
+    );
+    logger.info(`Bulk upsert: POST ${BULK_UPSERT_PATH} enabled`);
+  }
 
   // ── REST at /api/v1/* ──
   const restRoutes = [

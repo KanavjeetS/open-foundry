@@ -334,4 +334,33 @@ describe("OidcAuthenticator", () => {
       expect(user.roles).toEqual(["clinician"]);
     });
   });
+  describe("client identity (azp claim)", () => {
+    it("carries the azp claim as clientId", async () => {
+      const auth = createAuthenticator({ defaultTenantId: "ct" });
+      const token = await signToken({
+        sub: "service-account-ct-bridge",
+        azp: "ct-bridge",
+        roles: ["bridge"],
+      });
+
+      const user = await auth.authenticate(token);
+      expect(user.clientId).toBe("ct-bridge");
+    });
+
+    it("leaves clientId undefined when the token has no azp claim", async () => {
+      const auth = createAuthenticator({ defaultTenantId: "ct" });
+      const token = await signToken({ sub: "user-no-azp" });
+
+      const user = await auth.authenticate(token);
+      expect(user.clientId).toBeUndefined();
+    });
+
+    it("ignores a non-string azp claim", async () => {
+      const auth = createAuthenticator({ defaultTenantId: "ct" });
+      const token = await signToken({ sub: "user-bad-azp", azp: 42 });
+
+      const user = await auth.authenticate(token);
+      expect(user.clientId).toBeUndefined();
+    });
+  });
 });

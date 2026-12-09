@@ -93,6 +93,100 @@ npx graphql-codegen \
 npx @asyncapi/generator asyncapi.yaml @asyncapi/typescript-template -o ./generated/events
 ```
 
+## Bulk upsert
+
+`POST /api/v1/bulk/upsert` loads a batch of objects and links in one atomic
+transaction. It exists for connector loads (the CT bridge), not for application
+writes. It is deployment-gated and is not listed in the generated OpenAPI or
+GraphQL contracts.
+
+### Configuration
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BULK_UPSERT_CLIENT_IDS` | unset | Comma-separated `azp` values allowed to call the route. **Unset: the route is not mounted and returns 404.** |
+| `BULK_UPSERT_ROLE` | `bridge` | Role the caller's token must carry, in addition to an allowed client. |
+| `BULK_UPSERT_MAX_OPS` | `1000` | Operations per batch. Values above 1000 are capped at 1000. |
+| `BULK_UPSERT_MAX_BYTES` | `4mb` | Largest request body (`b`, `kb` or `mb` suffix). |
+
+### Request and response
+
+```json
+{"batchId":"b-0001","compareProperty":"ontHash","operations":[
+ {"op":"upsertObject","type":"Invoice","id":"inv:bpi:1","properties":{"amountEur":10.5}},
+ {"op":"upsertLink","linkType":"BilledBy","from":"inv:bpi:1","to":"sup:bpi:9","properties":{}}]}
+```
+
+- `batchId` is required; it is also the idempotency key and the audit action id.
+  It must match `^[A-Za-z0-9][A-Za-z0-9._:@-]{0,199}$`. Object and link ids follow
+  the same rule.
+- The tenant comes only from the token. A `tenantId` anywhere in the body is `400 TENANT_IN_BODY`.
+- Only declared, stored properties of schema types are accepted. Fields named
+  `_*` or `id`, computed fields and link fields are `PROTECTED_FIELD`. A
+  list-typed property is `UNSUPPORTED_TYPE`.
+- `compareProperty` must be a declared property of every object type in the batch.
+  An object whose stored value of it is equal is `unchanged` and gets no write and no version.
+  Without it, an object is unchanged only when every declared property is equal.
+- A soft-deleted row sent again is revived (`updated`).
+- A link key is its `id` when given, otherwise a deterministic key derived from the
+  link type and its two endpoints.
+- No delete operation exists on this route.
+
+`200` returns `{"data":{"batchId","objects":{created,updated,unchanged},"links":{...},"tuples":{"minted","failed"}}}`.
+
+Errors use the standard envelope. A `400` carries `details.errorCount` and the first
+20 entries of `details.errors` as `{index, code, field?}`; `index` is `-1` for a
+batch-level problem. Responses never contain a property value, and a non-platform
+error is `INTERNAL_ERROR`.
+
+| Status | Code | Cause |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | Any validation issue. Nothing is written. |
+| 400 | `LINK_ENDPOINT_NOT_FOUND` | A link endpoint is missing or soft-deleted in the tenant. |
+| 401 | `UNAUTHENTICATED` | No Bearer token (required even in development), or an invalid token. |
+| 403 | `FORBIDDEN` | The token's `azp` is not allowed, or the role is missing. A denied audit record is written. |
+| 409 | `CARDINALITY_VIOLATION`, `LINK_KEY_CONFLICT`, `ID_CONFLICT` | Storage refused the batch. Nothing is written. |
+| 413 | `BATCH_TOO_LARGE` | More than the operation limit, or a body over the byte limit. |
+| 429 | `RATE_LIMITED` | The rate limiter refused the caller. |
+| 500 | `AUDIT_WRITE_FAILED` | The batch committed but its audit record was not saved. Retrying is safe: every row is then `unchanged`. |
+
+### Relationship tuples
+
+For each link this batch **created** whose type is in the OpenFGA link map, the
+route writes one tuple `(toType:toId, relation, fromType:fromId)` after the commit,
+in chunks of 100. Updated and unchanged links write nothing. Tuple writes are best
+effort: a failed write is counted in `tuples.failed`, the batch still returns `200`.
+When OpenFGA is not configured (including development), nothing is written.
+
+### Audit
+
+One audit record per batch, written after the commit, also for `400`, `403` and `409`
+responses. It records `actor.type = connector`, the counts, the object and link type
+names, the tuple counts and the error codes. It holds no ids and no property values.
+A `413` is not audited, because no batch was accepted for processing.
+
+### Behaviour notes
+
+- Bulk writes do not update the AGE graph mirror, and they emit no per-row
+  change events. Downstream consumers must read the batch response or the audit trail.
+- FGA object ids are global across tenants. This is acceptable while `ct` is the
+  only tenant; review it before any multi-tenant use.
+
+### Keycloak client for the bridge
+
+Guidance for the `ct-bridge` client in the realm used by the platform:
+
+- Confidential client (`publicClient: false`), `serviceAccountsEnabled: true`,
+  standard flow, direct access grants and implicit flow off, access token lifetime 300 s.
+- Realm role `bridge` assigned to the `service-account-ct-bridge` user.
+- Protocol mappers:
+  - `oidc-audience-mapper` with `included.client.audience = openfoundry`. This is
+    required because `aud` must equal `OIDC_CLIENT_ID`.
+  - `oidc-hardcoded-claim-mapper` setting `tenant_id = ct`.
+  - `oidc-usermodel-realm-role-mapper` with `claim.name = roles`.
+- `azp` is `ct-bridge` automatically.
+- API environment: `BULK_UPSERT_CLIENT_IDS=ct-bridge`, `BULK_UPSERT_ROLE=bridge`.
+
 ## Versioning
 
 Released spec metadata is stamped with the platform version from the root

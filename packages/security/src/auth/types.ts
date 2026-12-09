@@ -19,6 +19,8 @@ export interface AuthenticatedUser {
   groups: string[];
   /** Tenant identifier (from claim or configured mapping). */
   tenantId: string;
+  /** OAuth client that obtained the token (the `azp` claim), when present. */
+  clientId?: string;
 }
 
 /** Platform identity derived from authentication, compatible with AuditActor. */

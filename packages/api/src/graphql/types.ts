@@ -98,6 +98,8 @@ export interface AuthenticatedUserInfo {
   roles: string[];
   groups: string[];
   tenantId: string;
+  /** OAuth client that obtained the token (the `azp` claim), when present. */
+  clientId?: string;
 }
 
 /**

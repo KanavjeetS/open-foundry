@@ -515,4 +515,74 @@ describe("AuthorizationService", () => {
       }
     });
   });
+  describe("writeRelationships() (bulk tuple writes)", () => {
+    /** A client that records each writeTuples batch and can fail one call. */
+    function recordingClient(failOnCall?: number) {
+      const batches: Array<Array<{ user: string; relation: string; object: string }>> = [];
+      const client: OpenFgaClientInterface = {
+        async check() {
+          return { allowed: false };
+        },
+        async listObjects() {
+          return { objects: [] };
+        },
+        async writeTuples(tuples) {
+          batches.push(tuples.map((t) => ({ ...t })));
+          if (failOnCall === batches.length) throw new Error("fga unavailable");
+          return {};
+        },
+        async deleteTuples() {
+          return {};
+        },
+      };
+      return { client, batches };
+    }
+
+    function tuples(n: number) {
+      return Array.from({ length: n }, (_, i) => ({
+        user: `ward:w${i}`,
+        relation: "org",
+        object: `patient:p${i}`,
+      }));
+    }
+
+    it("writes tuples in chunks of 100 and reports them all as minted", async () => {
+      const { client, batches } = recordingClient();
+      const service = new AuthorizationService(client, []);
+
+      const result = await service.writeRelationships(tuples(250));
+
+      expect(batches.map((b) => b.length)).toEqual([100, 100, 50]);
+      expect(result).toEqual({ minted: 250, failed: 0 });
+    });
+
+    it("writes each tuple as its user, relation and object", async () => {
+      const { client, batches } = recordingClient();
+      const service = new AuthorizationService(client, []);
+
+      await service.writeRelationships(tuples(1));
+
+      expect(batches[0]).toEqual([{ user: "ward:w0", relation: "org", object: "patient:p0" }]);
+    });
+
+    it("does nothing for an empty list", async () => {
+      const { client, batches } = recordingClient();
+      const service = new AuthorizationService(client, []);
+
+      const result = await service.writeRelationships([]);
+
+      expect(batches).toHaveLength(0);
+      expect(result).toEqual({ minted: 0, failed: 0 });
+    });
+
+    it("counts a failing chunk as failed without throwing, and still writes the other chunks", async () => {
+      const { client, batches } = recordingClient(2);
+      const service = new AuthorizationService(client, []);
+
+      const result = await service.writeRelationships(tuples(250));
+
+      expect(batches).toHaveLength(3);
+      expect(result).toEqual({ minted: 150, failed: 100 });
+    });
+  });
 });

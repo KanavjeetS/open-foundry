@@ -135,6 +135,11 @@ export class OidcAuthenticator {
     // Resolve roles via mapping
     const roles = this.resolveUserRoles(claimsRecord);
 
+    // `azp` names the OAuth client that obtained the token. Only a string is
+    // kept; anything else is treated as absent.
+    const azp = claimsRecord["azp"];
+    const clientId = typeof azp === "string" && azp !== "" ? azp : undefined;
+
     return {
       id: sub,
       name: this.extractStringClaim(claimsRecord, "name", ""),
@@ -142,6 +147,7 @@ export class OidcAuthenticator {
       roles,
       groups: resolveGroups(claimsRecord),
       tenantId,
+      ...(clientId !== undefined ? { clientId } : {}),
     };
   }
 

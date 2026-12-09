@@ -16,6 +16,16 @@ import { AuthorizationError } from "./types.js";
 
 const authzLogger = createLogger("authorization-service");
 
+/** A relationship tuple: OpenFGA user, relation and object. */
+export interface RelationshipTuple {
+  user: string;
+  relation: string;
+  object: string;
+}
+
+/** Largest number of tuples sent in one OpenFGA write request. */
+const WRITE_TUPLE_CHUNK_SIZE = 100;
+
 /**
  * True when OpenFGA rejected the request because the relation is not defined on
  * the type in the loaded authorization model (HTTP 400 validation_error, e.g.
@@ -200,6 +210,43 @@ export class AuthorizationService {
       } catch (error: unknown) {
         throw this.wrapError("WRITE_FAILED", error);
       }
+    });
+  }
+
+  /**
+   * Write many relationship tuples, in chunks of 100.
+   *
+   * Best effort: a chunk the client rejects is counted as failed and the
+   * remaining chunks are still written. This method does not throw on a
+   * failed chunk; the caller reports the counts. Only the error name is
+   * logged, never the tuples, since the client's error text can echo them.
+   *
+   * @returns how many tuples were written (`minted`) and how many were not (`failed`)
+   */
+  async writeRelationships(
+    tuples: RelationshipTuple[],
+  ): Promise<{ minted: number; failed: number }> {
+    return withSpan(tracer, "authz.writeRelationships", {}, async () => {
+      let minted = 0;
+      let failed = 0;
+      for (let start = 0; start < tuples.length; start += WRITE_TUPLE_CHUNK_SIZE) {
+        const chunk = tuples.slice(start, start + WRITE_TUPLE_CHUNK_SIZE).map((t) => ({
+          user: t.user,
+          relation: t.relation,
+          object: t.object,
+        }));
+        try {
+          await this.client.writeTuples(chunk);
+          minted += chunk.length;
+        } catch (error: unknown) {
+          failed += chunk.length;
+          authzLogger.warn(
+            { err: error instanceof Error ? error.name : "unknown", chunkSize: chunk.length },
+            "Relationship tuple chunk was not written",
+          );
+        }
+      }
+      return { minted, failed };
     });
   }
 
