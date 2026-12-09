@@ -15,6 +15,14 @@ import type {
   CloudEventConfig,
   CloudEvent,
 } from './types.js';
+import {
+  NonRetryableSideEffectError,
+  WEBHOOK_ENV_ALLOWLIST_VAR,
+  parseEnvAllowlist,
+  resolveBodyTemplate,
+  resolveHeaderValue,
+  substitutePlaceholders,
+} from './webhook-templates.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -125,6 +133,8 @@ export class SideEffectExecutor implements SideEffectHandler {
         };
       } catch (err) {
         lastError = err instanceof Error ? err.message : String(err);
+        // A refused template or a 4xx answer will fail the same way again.
+        if (err instanceof NonRetryableSideEffectError) break;
       }
     }
 
@@ -140,34 +150,51 @@ export class SideEffectExecutor implements SideEffectHandler {
   /**
    * Execute a webhook side-effect: HTTP POST with configurable URL, body, retries.
    */
-  async executeWebhook(
-    config: WebhookConfig,
-    context: Record<string, unknown>,
-  ): Promise<void> {
-    const body = config.body !== undefined
-      ? this.resolveBody(config.body, context)
-      : context;
+  async executeWebhook(config: WebhookConfig, context: Record<string, unknown>): Promise<void> {
+    // Read at execution time, so the allow-list in force now is the one applied.
+    const env = this.config.env ?? process.env;
+    const allowlist = parseEnvAllowlist(env[WEBHOOK_ENV_ALLOWLIST_VAR]);
 
-    const response = await this.config.httpClient.post(config.url, body, {
-      headers: {
-        'Content-Type': 'application/json',
-        ...config.headers,
-      },
+    if (typeof config.url !== 'string' || config.url === '') {
+      throw new NonRetryableSideEffectError('Webhook url is missing.');
+    }
+    const url = substitutePlaceholders(config.url, 'Webhook URL', env, allowlist);
+    if (/[\r\n]/.test(url)) {
+      throw new NonRetryableSideEffectError(
+        'Webhook URL contains a line break; the request was not sent.',
+      );
+    }
+
+    // Everything is resolved before the first request, so a refused template
+    // sends nothing.
+    const headers: Record<string, string> = Object.fromEntries([
+      ['Content-Type', 'application/json'],
+      ...Object.entries(config.headers ?? {}).map(([name, value]) => [
+        name,
+        resolveHeaderValue(name, value, context, env, allowlist),
+      ]),
+    ]);
+    const body = config.body !== undefined ? resolveBodyTemplate(config.body, context) : context;
+
+    const response = await this.config.httpClient.post(url, body, {
+      headers,
       timeoutMs: config.timeoutMs ?? 10_000,
     });
 
     if (response.status >= 400) {
-      throw new Error(`Webhook returned HTTP ${response.status}`);
+      const message = `Webhook returned HTTP ${response.status}`;
+      // 429 and 5xx may succeed on a later attempt. Other 4xx answers will not.
+      if (response.status === 429 || response.status >= 500) {
+        throw new Error(message);
+      }
+      throw new NonRetryableSideEffectError(message);
     }
   }
 
   /**
    * Execute an event side-effect: emit CloudEvent to event bus.
    */
-  async executeEvent(
-    config: CloudEventConfig,
-    _context: Record<string, unknown>,
-  ): Promise<void> {
+  async executeEvent(config: CloudEventConfig, _context: Record<string, unknown>): Promise<void> {
     if (!this.config.eventBus) {
       throw new Error('Event bus not configured');
     }
@@ -203,13 +230,5 @@ export class SideEffectExecutor implements SideEffectHandler {
       policy === 'RETRY_INDEFINITELY' ? MAX_BACKOFF_CAP_MS : BASE_DELAY_MS * 16,
     );
     await new Promise((resolve) => setTimeout(resolve, delay));
-  }
-
-  /**
-   * Resolve template strings in the body using context values.
-   * Simple pass-through for now; could support mustache-style templates later.
-   */
-  private resolveBody(body: unknown, _context: Record<string, unknown>): unknown {
-    return body;
   }
 }

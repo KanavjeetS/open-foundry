@@ -21,6 +21,7 @@ import type {
 } from '@openfoundry/spi';
 import type { ParsedSchema, ActionType } from '@openfoundry/odl';
 import { createLogger } from '@openfoundry/observability';
+import { webhookReferencePaths } from '../sideeffects/webhook-templates.js';
 import type {
   ActionManifest,
   ActionEffect,
@@ -304,17 +305,24 @@ export class ActionExecutor {
     // Step 6: SIDE-EFFECTS — execute inline with retry
     // ------------------------------------------------------------------
     if (this.config.sideEffectHandler && manifest.sideEffects.length > 0) {
+      // Side-effects see the effect context plus `action` (this execution's id
+      // and type), so webhook bodies and headers can reference action.id. The
+      // id is the one the audit record carries. Effects never see it.
+      const sideEffectContext: Record<string, unknown> = {
+        ...effectContext,
+        action: { id: actionId, type: actionType },
+      };
       for (const se of manifest.sideEffects) {
         // Interpolate event `data` values against the action context so
         // payloads carry resolved IDs/values (e.g. "bed.id" → the bed's id),
         // not the literal expression strings. Link paths (e.g. "bed.ward.id")
         // were pre-resolved into the context by preResolveLinkPaths.
-        const seConfig = this.resolveSideEffectConfig(se.type, se.config, effectContext);
+        const seConfig = this.resolveSideEffectConfig(se.type, se.config, sideEffectContext);
         const seResult = await this.config.sideEffectHandler.execute(
           se.name,
           se.type,
           seConfig,
-          effectContext,
+          sideEffectContext,
           se.retries,
         );
 
@@ -612,6 +620,12 @@ export class ActionExecutor {
           if (typeof expr === 'string' && expr.includes('.') && !expr.startsWith("'")) {
             paths.add(expr);
           }
+        }
+      }
+      // Webhook body and header references get the same link pre-resolution.
+      if (se.type === 'webhook' && cfg) {
+        for (const expr of webhookReferencePaths(cfg)) {
+          paths.add(expr);
         }
       }
     }

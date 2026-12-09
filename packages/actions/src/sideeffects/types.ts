@@ -100,4 +100,9 @@ export interface SideEffectExecutorConfig {
   eventBus?: EventBus;
   /** Default rollback policy if not specified on the manifest. */
   defaultPolicy?: RollbackPolicy;
+  /**
+   * Environment for webhook ${NAME} placeholders and WEBHOOK_ENV_ALLOWLIST.
+   * Defaults to process.env, read at execution time.
+   */
+  env?: Readonly<Record<string, string | undefined>>;
 }

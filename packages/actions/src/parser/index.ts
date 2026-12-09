@@ -10,6 +10,7 @@ import { parse as parseYaml } from 'yaml';
 
 import type { ParsedSchema } from '@openfoundry/odl';
 
+import { validateWebhookConfigs } from '../sideeffects/webhook-templates.js';
 import type {
   ActionManifest,
   ActionEffect,
@@ -101,6 +102,10 @@ export function parseActionManifest(
     rollback,
     undo,
   };
+
+  // Webhook templates: URL placeholders and references, header names and
+  // values. Refused here, at load time, not when the action runs.
+  validateWebhookConfigs(manifest, schema, errors);
 
   // Step 8: Cross-reference with schema if provided
   if (schema) {
