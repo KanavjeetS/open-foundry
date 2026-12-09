@@ -7,10 +7,17 @@
 
 // ─── Effect types (discriminated union) ───
 
+/**
+ * A value in an effect's `set` / `properties` map. Strings are expressions
+ * (references such as "params.reason", or quoted literals); booleans, numbers
+ * and null are literal values and are kept as written in the manifest.
+ */
+export type EffectValue = string | number | boolean | null;
+
 export interface UpdateObjectEffect {
   type: 'updateObject';
   target: string;
-  set: Record<string, string>;
+  set: Record<string, EffectValue>;
   condition?: string;
 }
 
@@ -19,7 +26,7 @@ export interface CreateLinkEffect {
   linkType: string;
   from: string;
   to: string;
-  properties?: Record<string, string>;
+  properties?: Record<string, EffectValue>;
   condition?: string;
 }
 
@@ -37,7 +44,7 @@ export interface DeleteLinkEffect {
 export interface CreateObjectEffect {
   type: 'createObject';
   objectType: string;
-  properties: Record<string, string>;
+  properties: Record<string, EffectValue>;
 }
 
 /**

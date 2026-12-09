@@ -23,6 +23,7 @@ import type {
   RollbackConfig,
   RollbackPolicy,
   UndoConfig,
+  EffectValue,
   ManifestIssue,
   ManifestValidationResult,
 } from './types.js';
@@ -370,7 +371,7 @@ function parseUpdateObject(
 
   if (!valid) return undefined;
 
-  const set = toStringRecord(item['set'] as Record<string, unknown>);
+  const set = toEffectRecord(item['set'] as Record<string, unknown>);
   const condition = typeof item['condition'] === 'string' ? item['condition'] : undefined;
 
   return {
@@ -421,7 +422,7 @@ function parseCreateLink(
   if (!valid) return undefined;
 
   const properties = item['properties'] && typeof item['properties'] === 'object' && !Array.isArray(item['properties'])
-    ? toStringRecord(item['properties'] as Record<string, unknown>)
+    ? toEffectRecord(item['properties'] as Record<string, unknown>)
     : undefined;
 
   const condition = typeof item['condition'] === 'string' ? item['condition'] : undefined;
@@ -526,7 +527,7 @@ function parseCreateObject(
   return {
     type: 'createObject',
     objectType: item['objectType'] as string,
-    properties: toStringRecord(item['properties'] as Record<string, unknown>),
+    properties: toEffectRecord(item['properties'] as Record<string, unknown>),
   };
 }
 
@@ -907,12 +908,24 @@ const CEL_KEYWORDS = new Set([
 
 // ─── Utility ───
 
-function toStringRecord(obj: Record<string, unknown>): Record<string, string> {
-  const result: Record<string, string> = {};
+/**
+ * Keep scalar YAML values typed: booleans, numbers and null stay as written,
+ * so `set: { onHold: true }` stores a boolean. Strings are left as-is.
+ * Anything else (a nested mapping or sequence) is stringified as before.
+ */
+function toEffectRecord(obj: Record<string, unknown>): Record<string, EffectValue> {
+  const result: Record<string, EffectValue> = {};
   for (const [key, value] of Object.entries(obj)) {
-    result[key] = String(value);
+    result[key] = toEffectValue(value);
   }
   return result;
+}
+
+function toEffectValue(value: unknown): EffectValue {
+  if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return value;
+  }
+  return String(value);
 }
 
 // Re-export types

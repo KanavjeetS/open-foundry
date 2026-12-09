@@ -29,6 +29,7 @@ import type {
   DeleteLinkEffect,
   CreateObjectEffect,
   RecordConsentEffect,
+  EffectValue,
 } from '../parser/types.js';
 import type {
   ActionActor,
@@ -1035,7 +1036,10 @@ export class ActionExecutor {
     }
   }
 
-  private resolveExpression(expr: string, context: Record<string, unknown>): unknown {
+  private resolveExpression(expr: EffectValue, context: Record<string, unknown>): unknown {
+    // Typed YAML literals (boolean, number, null) are values, not references
+    if (typeof expr !== 'string') return expr;
+
     // String literal: 'VALUE'
     if (expr.startsWith("'") && expr.endsWith("'")) {
       return expr.slice(1, -1);

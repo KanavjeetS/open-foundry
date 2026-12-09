@@ -845,4 +845,101 @@ version: 1
       expect(result.manifest!.rollback).toBeUndefined();
     });
   });
+
+  // -------------------------------------------------------------------------
+  // Typed effect values: set / properties keep YAML booleans, numbers and null
+  // -------------------------------------------------------------------------
+
+  describe('typed effect values', () => {
+    const TYPED_EFFECTS_YAML = `
+action: FlagInvoice
+version: 1
+reversible: false
+effects:
+  - type: updateObject
+    target: invoice
+    set:
+      onHold: true
+      cleared: false
+      count: 3
+      ratio: 0.5
+      currentWard: null
+      status: ACTIVE
+      owner: params.owner
+      note: "true"
+      code: '3'
+  - type: createObject
+    objectType: Note
+    properties:
+      flagged: true
+      priority: 2
+      text: "3"
+  - type: createLink
+    linkType: TaggedWith
+    from: invoice
+    to: tag
+    properties:
+      urgent: true
+      rank: 1
+      label: 'false'
+`;
+
+    it('keeps boolean set values as booleans', () => {
+      const { manifest, errors } = parseActionManifest(TYPED_EFFECTS_YAML);
+      expect(errors).toEqual([]);
+      const update = manifest!.effects[0]! as { type: 'updateObject'; set: Record<string, unknown> };
+      expect(update.set['onHold']).toBe(true);
+      expect(typeof update.set['onHold']).toBe('boolean');
+      expect(update.set['cleared']).toBe(false);
+      expect(typeof update.set['cleared']).toBe('boolean');
+    });
+
+    it('keeps number set values as numbers', () => {
+      const { manifest } = parseActionManifest(TYPED_EFFECTS_YAML);
+      const update = manifest!.effects[0]! as { type: 'updateObject'; set: Record<string, unknown> };
+      expect(update.set['count']).toBe(3);
+      expect(typeof update.set['count']).toBe('number');
+      expect(update.set['ratio']).toBe(0.5);
+      expect(typeof update.set['ratio']).toBe('number');
+    });
+
+    it('keeps null set values as null', () => {
+      const { manifest } = parseActionManifest(TYPED_EFFECTS_YAML);
+      const update = manifest!.effects[0]! as { type: 'updateObject'; set: Record<string, unknown> };
+      expect(update.set['currentWard']).toBeNull();
+    });
+
+    it('keeps quoted YAML scalars and plain names as strings', () => {
+      const { manifest } = parseActionManifest(TYPED_EFFECTS_YAML);
+      const update = manifest!.effects[0]! as { type: 'updateObject'; set: Record<string, unknown> };
+      expect(update.set['note']).toBe('true');
+      expect(typeof update.set['note']).toBe('string');
+      expect(update.set['code']).toBe('3');
+      expect(typeof update.set['code']).toBe('string');
+      expect(update.set['status']).toBe('ACTIVE');
+      expect(update.set['owner']).toBe('params.owner');
+    });
+
+    it('keeps createObject property types', () => {
+      const { manifest } = parseActionManifest(TYPED_EFFECTS_YAML);
+      const create = manifest!.effects[1]! as { type: 'createObject'; properties: Record<string, unknown> };
+      expect(create.properties['flagged']).toBe(true);
+      expect(typeof create.properties['flagged']).toBe('boolean');
+      expect(create.properties['priority']).toBe(2);
+      expect(typeof create.properties['priority']).toBe('number');
+      expect(create.properties['text']).toBe('3');
+      expect(typeof create.properties['text']).toBe('string');
+    });
+
+    it('keeps createLink property types', () => {
+      const { manifest } = parseActionManifest(TYPED_EFFECTS_YAML);
+      const link = manifest!.effects[2]! as { type: 'createLink'; properties?: Record<string, unknown> };
+      expect(link.properties!['urgent']).toBe(true);
+      expect(typeof link.properties!['urgent']).toBe('boolean');
+      expect(link.properties!['rank']).toBe(1);
+      expect(typeof link.properties!['rank']).toBe('number');
+      expect(link.properties!['label']).toBe('false');
+      expect(typeof link.properties!['label']).toBe('string');
+    });
+  });
 });

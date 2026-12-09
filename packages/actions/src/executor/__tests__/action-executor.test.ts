@@ -1865,6 +1865,181 @@ effects:
   });
 
   // -------------------------------------------------------------------------
+  // Typed effect values (set / properties keep booleans and numbers)
+  // -------------------------------------------------------------------------
+
+  describe('typed effect values', () => {
+    const FLAG_YAML = `
+action: DischargePatient
+version: 1
+reversible: false
+effects:
+  - type: updateObject
+    target: patient
+    set:
+      onHold: true
+      cleared: false
+      visits: 3
+      ratio: 0.5
+      note: "true"
+      code: '3'
+`;
+
+    it('stores booleans and numbers from set as typed values', async () => {
+      const { manifest } = parseActionManifest(FLAG_YAML);
+      const result = await executor.execute(
+        manifest!, { patient: patient._id }, ACTOR, ACTION_CTX, NHS_SCHEMA,
+      );
+      expect(result.success).toBe(true);
+
+      const updated = await storage.getObject(REQ_CTX, 'Patient', patient._id);
+      expect(updated!['onHold']).toBe(true);
+      expect(typeof updated!['onHold']).toBe('boolean');
+      expect(updated!['cleared']).toBe(false);
+      expect(typeof updated!['cleared']).toBe('boolean');
+      expect(updated!['visits']).toBe(3);
+      expect(typeof updated!['visits']).toBe('number');
+      expect(updated!['ratio']).toBe(0.5);
+    });
+
+    it('keeps quoted YAML scalars as strings', async () => {
+      const { manifest } = parseActionManifest(FLAG_YAML);
+      await executor.execute(manifest!, { patient: patient._id }, ACTOR, ACTION_CTX, NHS_SCHEMA);
+
+      const updated = await storage.getObject(REQ_CTX, 'Patient', patient._id);
+      expect(updated!['note']).toBe('true');
+      expect(typeof updated!['note']).toBe('string');
+      expect(updated!['code']).toBe('3');
+      expect(typeof updated!['code']).toBe('string');
+    });
+
+    it('resolves a parameter reference and keeps the parameter type', async () => {
+      const yaml = `
+action: DischargePatient
+version: 1
+reversible: false
+effects:
+  - type: updateObject
+    target: patient
+    set:
+      onHold: "params.urgent"
+      destination: "params.destination"
+`;
+      const { manifest } = parseActionManifest(yaml);
+      const result = await executor.execute(
+        manifest!, { patient: patient._id, urgent: true, destination: 'HOME' }, ACTOR, ACTION_CTX, NHS_SCHEMA,
+      );
+      expect(result.success).toBe(true);
+
+      const updated = await storage.getObject(REQ_CTX, 'Patient', patient._id);
+      expect(updated!['onHold']).toBe(true);
+      expect(typeof updated!['onHold']).toBe('boolean');
+      expect(updated!['destination']).toBe('HOME');
+    });
+
+    it('keeps booleans and numbers in createObject properties', async () => {
+      const yaml = `
+action: DischargePatient
+version: 1
+reversible: false
+effects:
+  - type: createObject
+    objectType: Patient
+    properties:
+      name: "params.name"
+      status: "ACTIVE"
+      onHold: true
+      visits: 2
+      code: '2'
+`;
+      const { manifest } = parseActionManifest(yaml);
+      const result = await executor.execute(
+        manifest!, { patient: patient._id, name: 'Jane Doe' }, ACTOR, ACTION_CTX, NHS_SCHEMA,
+      );
+      expect(result.success).toBe(true);
+
+      const created = result.affectedObjects.find((a) => a.type === 'Patient' && a.changeType === 'created');
+      expect(created).toBeDefined();
+      const obj = await storage.getObject(REQ_CTX, 'Patient', created!.id);
+      expect(obj!['onHold']).toBe(true);
+      expect(typeof obj!['onHold']).toBe('boolean');
+      expect(obj!['visits']).toBe(2);
+      expect(typeof obj!['visits']).toBe('number');
+      expect(obj!['code']).toBe('2');
+      expect(typeof obj!['code']).toBe('string');
+    });
+
+    it('keeps booleans and numbers in createLink properties', async () => {
+      const yaml = `
+action: AdmitPatient
+version: 1
+reversible: false
+effects:
+  - type: createLink
+    linkType: AdmittedTo
+    from: patient
+    to: ward
+    properties:
+      urgent: true
+      rank: 1
+      tag: 'false'
+`;
+      const { manifest } = parseActionManifest(yaml);
+      const result = await executor.execute(
+        manifest!,
+        { patient: patient._id, ward: ward._id, consultant: consultant._id },
+        ACTOR, ACTION_CTX, NHS_SCHEMA,
+      );
+      expect(result.success).toBe(true);
+
+      const links = await storage.getLinks(REQ_CTX, patient._id, 'AdmittedTo', 'outbound');
+      const link = links.items.find((l) => l._toId === ward._id);
+      expect(link).toBeDefined();
+      expect(link!['urgent']).toBe(true);
+      expect(typeof link!['urgent']).toBe('boolean');
+      expect(link!['rank']).toBe(1);
+      expect(typeof link!['rank']).toBe('number');
+      expect(link!['tag']).toBe('false');
+      expect(typeof link!['tag']).toBe('string');
+    });
+
+    it('a later precondition reads back the stored boolean', async () => {
+      const { manifest: setFlags } = parseActionManifest(FLAG_YAML);
+      const first = await executor.execute(
+        setFlags!, { patient: patient._id }, ACTOR, ACTION_CTX, NHS_SCHEMA,
+      );
+      expect(first.success).toBe(true);
+
+      // "== true" and "== false" only match when the stored values are booleans
+      // (the mock CEL compares with ===), so both checks exercise the round trip.
+      const checkYaml = `
+action: DischargePatient
+version: 1
+reversible: false
+preconditions:
+  - expr: "patient.onHold == true"
+    error: "Patient must be on hold"
+  - expr: "patient.cleared == false"
+    error: "Patient must not be cleared"
+effects:
+  - type: updateObject
+    target: patient
+    set:
+      visits: 4
+`;
+      const { manifest: check } = parseActionManifest(checkYaml);
+      const second = await executor.execute(
+        check!, { patient: patient._id }, ACTOR, ACTION_CTX, NHS_SCHEMA,
+      );
+      expect(second.errors).toEqual([]);
+      expect(second.success).toBe(true);
+
+      const updated = await storage.getObject(REQ_CTX, 'Patient', patient._id);
+      expect(updated!['visits']).toBe(4);
+    });
+  });
+
+  // -------------------------------------------------------------------------
   // recordConsent effect (governed consent recording)
   // -------------------------------------------------------------------------
 
