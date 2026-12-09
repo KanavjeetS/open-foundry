@@ -64,8 +64,8 @@ function error(status: number, message: string): CdmResponse {
 
 /** Object-kind source types exposed via list/by-id routes. */
 export const OBJECT_SOURCE_TYPES = NHS_ACUTE_CDM_PROFILE.resources
-  .filter(r => r.sourceKind === 'object')
-  .map(r => r.sourceType);
+  .filter((r) => r.sourceKind === 'object')
+  .map((r) => r.sourceType);
 
 /**
  * Build the public CDM metadata body (profile + compatibility matrix + gap
@@ -78,7 +78,7 @@ export function buildCdmMetadata(): Record<string, unknown> {
     cdmVersion: profile.cdmVersion,
     cdmStatus: profile.cdmStatus,
     subset: profile.subset,
-    resources: profile.resources.map(r => ({
+    resources: profile.resources.map((r) => ({
       cdmResource: r.cdmResource,
       sourceType: r.sourceType,
       sourceKind: r.sourceKind,
@@ -126,21 +126,25 @@ export function createCdmRouter(config: CdmRouterConfig) {
 
     // Object-kind resources.
     if (!OBJECT_SOURCE_TYPES.includes(head)) {
-      return error(404, `CDM source type '${head}' is not exposed. Known: ${OBJECT_SOURCE_TYPES.join(', ')}, Encounter.`);
+      return error(
+        404,
+        `CDM source type '${head}' is not exposed. Known: ${OBJECT_SOURCE_TYPES.join(', ')}, Encounter.`,
+      );
     }
 
     // Dataset export: GET /cdm/{SourceType}/export?format=ndjson|csv
     if (id === 'export') {
       const requested = (req.query['format'] ?? 'ndjson').toLowerCase();
       if (!EXPORT_FORMATS.includes(requested as ExportFormat)) {
-        return error(400, `Unsupported export format '${requested}'. Use one of: ${EXPORT_FORMATS.join(', ')}.`);
+        return error(
+          400,
+          `Unsupported export format '${requested}'. Use one of: ${EXPORT_FORMATS.join(', ')}.`,
+        );
       }
       return handleObjectExport(deps, req.user, head, requested as ExportFormat);
     }
 
-    return id
-      ? handleObjectRead(deps, req.user, head, id)
-      : handleObjectList(deps, req.user, head);
+    return id ? handleObjectRead(deps, req.user, head, id) : handleObjectList(deps, req.user, head);
   };
 }
 
@@ -163,7 +167,11 @@ export async function handleObjectRead(
     // FGA type names are snake_case (matches ODL→OpenFGA codegen + nhs-roles.fga,
     // e.g. DischargeRecord → discharge_record).
     const fgaType = toSnakeCase(sourceType);
-    const allowed = await deps.authorizationService.check(`user:${user.id}`, 'viewer', `${fgaType}:${id}`);
+    const allowed = await deps.authorizationService.check(
+      `user:${user.id}`,
+      'viewer',
+      `${fgaType}:${id}`,
+    );
     if (!allowed) return error(403, `Access denied to ${sourceType} ${id}`);
 
     const ctx = ctxFor(user);
@@ -171,12 +179,23 @@ export async function handleObjectRead(
     if (!obj) return error(404, `${sourceType}/${id} not found`);
 
     const { data } = deps.authorizationService.redactFields(
-      user.id, user.roles, sourceType, obj as unknown as Record<string, unknown>,
+      user.id,
+      user.roles,
+      sourceType,
+      obj as unknown as Record<string, unknown>,
     );
 
-    if (deps.consentService && isConsentSubject(sourceType)) {
+    if (
+      deps.consentService &&
+      isConsentSubject(sourceType) &&
+      !deps.consentExemptTypes?.has(sourceType)
+    ) {
       const consent = await deps.consentService.checkSingleObject(
-        data, id, DataPurpose.DIRECT_CARE, user.id, user.tenantId,
+        data,
+        id,
+        DataPurpose.DIRECT_CARE,
+        user.id,
+        user.tenantId,
       );
       if (consent._consentRestricted) return error(403, 'Consent denied for this record.');
     }
@@ -219,15 +238,17 @@ async function collectObjectRecords(
   const ctx = ctxFor(user);
   const mapping = findMappingBySourceType(NHS_ACUTE_CDM_PROFILE, sourceType)!;
   const fgaType = toSnakeCase(sourceType);
-  const allowedObjects = await deps.authorizationService.listObjects(`user:${user.id}`, 'viewer', fgaType);
+  const allowedObjects = await deps.authorizationService.listObjects(
+    `user:${user.id}`,
+    'viewer',
+    fgaType,
+  );
 
   // '*' sentinel (dev stub / unrestricted) → no id filter; otherwise restrict.
   const unrestricted = allowedObjects.includes('*');
   const allowedIds = unrestricted
     ? []
-    : allowedObjects
-        .map(o => o.split(':').pop())
-        .filter((v): v is string => !!v);
+    : allowedObjects.map((o) => o.split(':').pop()).filter((v): v is string => !!v);
 
   if (!unrestricted && allowedIds.length === 0) {
     return { records: [], capped: false };
@@ -251,21 +272,30 @@ async function collectObjectRecords(
   const items = capped ? page.items.slice(0, limit) : page.items;
 
   const redacted = deps.authorizationService.redactFieldsBatch(
-    user.id, user.roles, sourceType, items as unknown as Record<string, unknown>[],
+    user.id,
+    user.roles,
+    sourceType,
+    items as unknown as Record<string, unknown>[],
   );
 
-  let rows = redacted.map(r => r.data);
+  let rows = redacted.map((r) => r.data);
 
-  if (deps.consentService && isConsentSubject(sourceType)) {
+  if (
+    deps.consentService &&
+    isConsentSubject(sourceType) &&
+    !deps.consentExemptTypes?.has(sourceType)
+  ) {
     const consentResult = await deps.consentService.filterList(
       rows,
       (item: Record<string, unknown>) => String(item['_id'] ?? item['id'] ?? ''),
-      DataPurpose.DIRECT_CARE, user.id, user.tenantId,
+      DataPurpose.DIRECT_CARE,
+      user.id,
+      user.tenantId,
     );
     rows = consentResult.edges as Record<string, unknown>[];
   }
 
-  return { records: rows.map(r => projectToCdm(r, mapping, NHS_ACUTE_CDM_PROFILE)), capped };
+  return { records: rows.map((r) => projectToCdm(r, mapping, NHS_ACUTE_CDM_PROFILE)), capped };
 }
 
 export async function handleObjectList(
@@ -279,7 +309,12 @@ export async function handleObjectList(
     return {
       status: 200,
       headers: jsonHeaders(),
-      body: { resourceType: mapping.cdmResource, total: records.length, truncated: capped, records },
+      body: {
+        resourceType: mapping.cdmResource,
+        total: records.length,
+        truncated: capped,
+        records,
+      },
     };
   } catch (err) {
     logger.error({ err: err instanceof Error ? err.message : 'unknown' }, 'CDM object list error');
@@ -325,7 +360,10 @@ export async function handleObjectExport(
           'Content-Disposition': `attachment; filename="${filenameBase}.csv"`,
           ...truncationHeaders,
         },
-        body: toCsv(mapping.fields.map(f => f.cdmField), records),
+        body: toCsv(
+          mapping.fields.map((f) => f.cdmField),
+          records,
+        ),
       };
     }
 
@@ -337,10 +375,13 @@ export async function handleObjectExport(
         'Content-Disposition': `attachment; filename="${filenameBase}.ndjson"`,
         ...truncationHeaders,
       },
-      body: records.map(r => JSON.stringify(r)).join('\n'),
+      body: records.map((r) => JSON.stringify(r)).join('\n'),
     };
   } catch (err) {
-    logger.error({ err: err instanceof Error ? err.message : 'unknown' }, 'CDM object export error');
+    logger.error(
+      { err: err instanceof Error ? err.message : 'unknown' },
+      'CDM object export error',
+    );
     return error(500, 'Internal server error');
   }
 }
@@ -351,7 +392,7 @@ export async function handleObjectExport(
  * Nested values are JSON-encoded; the full structured form is in NDJSON.
  */
 function toCsv(cdmFields: string[], records: CdmRecord[]): string {
-  const columns = ['resourceType', 'id', ...cdmFields.filter(c => c !== 'id'), '_lossyFields'];
+  const columns = ['resourceType', 'id', ...cdmFields.filter((c) => c !== 'id'), '_lossyFields'];
   const escape = (value: unknown): string => {
     if (value === undefined || value === null) return '';
     let str: string;
@@ -365,10 +406,10 @@ function toCsv(cdmFields: string[], records: CdmRecord[]): string {
     return /[",\n\r]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
   };
   const header = columns.join(',');
-  const lines = records.map(rec => {
+  const lines = records.map((rec) => {
     const row = rec as unknown as Record<string, unknown>;
     return columns
-      .map(col => {
+      .map((col) => {
         if (col === '_lossyFields') return escape((rec._provenance?.lossyFields ?? []).join(';'));
         return escape(row[col]);
       })
@@ -390,7 +431,11 @@ export async function handleEncounterSearch(
     const patientId = patientParam.replace(/^Patient\//, '');
     if (!patientId) return error(400, 'Invalid patient reference.');
 
-    const allowed = await deps.authorizationService.check(`user:${user.id}`, 'viewer', `patient:${patientId}`);
+    const allowed = await deps.authorizationService.check(
+      `user:${user.id}`,
+      'viewer',
+      `patient:${patientId}`,
+    );
     if (!allowed) return error(403, `Access denied to Patient ${patientId}`);
 
     const ctx = ctxFor(user);
@@ -400,12 +445,17 @@ export async function handleEncounterSearch(
     // All pages: history comes oldest first, so one page of past admissions
     // could otherwise push out the current one.
     const admissions = await getAllLinks(
-      deps.linkManager, patientId, 'AdmittedTo', 'outbound', { includeDeleted: true, pageSize: QUERY_LIMIT }, ctx,
+      deps.linkManager,
+      patientId,
+      'AdmittedTo',
+      'outbound',
+      { includeDeleted: true, pageSize: QUERY_LIMIT },
+      ctx,
     );
 
     // Flatten links to object shape for the profile-driven projection
     // (same approach as the FHIR Encounter path).
-    const encounterObjects = admissions.map(link => ({
+    const encounterObjects = admissions.map((link) => ({
       _id: link._id,
       _version: link._version,
       _updatedAt: link._updatedAt,
@@ -418,15 +468,20 @@ export async function handleEncounterSearch(
     })) as unknown as Record<string, unknown>[];
 
     let rows = encounterObjects;
-    if (deps.consentService) {
+    // Consent for encounters is keyed on the patient (the consent subject).
+    if (deps.consentService && !deps.consentExemptTypes?.has('Patient')) {
       const consentResult = await deps.consentService.filterList(
-        rows, () => patientId, DataPurpose.DIRECT_CARE, user.id, user.tenantId,
+        rows,
+        () => patientId,
+        DataPurpose.DIRECT_CARE,
+        user.id,
+        user.tenantId,
       );
       rows = consentResult.edges as Record<string, unknown>[];
     }
 
     const mapping = findMappingBySourceType(NHS_ACUTE_CDM_PROFILE, 'AdmittedTo')!;
-    const records: CdmRecord[] = rows.map(r => projectToCdm(r, mapping, NHS_ACUTE_CDM_PROFILE));
+    const records: CdmRecord[] = rows.map((r) => projectToCdm(r, mapping, NHS_ACUTE_CDM_PROFILE));
 
     return {
       status: 200,
@@ -434,7 +489,10 @@ export async function handleEncounterSearch(
       body: { resourceType: 'Encounter', total: records.length, records },
     };
   } catch (err) {
-    logger.error({ err: err instanceof Error ? err.message : 'unknown' }, 'CDM Encounter search error');
+    logger.error(
+      { err: err instanceof Error ? err.message : 'unknown' },
+      'CDM Encounter search error',
+    );
     return error(500, 'Internal server error');
   }
 }

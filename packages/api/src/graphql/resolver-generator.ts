@@ -15,9 +15,25 @@
  *   fooChanged(id) → PubSub filter
  */
 
-import type { ParsedSchema, ObjectType, ActionType, FieldDefinition, LinkType, LinkDirective } from '@openfoundry/odl';
+import type {
+  ParsedSchema,
+  ObjectType,
+  ActionType,
+  FieldDefinition,
+  LinkType,
+  LinkDirective,
+} from '@openfoundry/odl';
 import { DataPurpose } from '@openfoundry/spi';
-import type { OntologyObject, OntologyLink, FilterExpression, AggregateQuery, AggregateField, AggregateFunction, SearchQuery, ErrorCategory } from '@openfoundry/spi';
+import type {
+  OntologyObject,
+  OntologyLink,
+  FilterExpression,
+  AggregateQuery,
+  AggregateField,
+  AggregateFunction,
+  SearchQuery,
+  ErrorCategory,
+} from '@openfoundry/spi';
 import type { ActionActor, ActionContext } from '@openfoundry/actions';
 import type { RedactionResult } from '@openfoundry/security';
 import { PubSub } from 'graphql-subscriptions';
@@ -52,11 +68,11 @@ import { applyConsentRecord } from '../consent/router.js';
 // ─── Helpers ───
 
 function isPrimaryField(field: FieldDefinition): boolean {
-  return field.directives.some(d => d.kind === 'primary');
+  return field.directives.some((d) => d.kind === 'primary');
 }
 
 function isParamField(field: FieldDefinition): boolean {
-  return field.directives.some(d => d.kind === 'param');
+  return field.directives.some((d) => d.kind === 'param');
 }
 
 /**
@@ -95,14 +111,18 @@ function convertFilter(filter: Record<string, unknown> | undefined): FilterExpre
     if (value == null) continue;
 
     if (key === 'AND' && Array.isArray(value)) {
-      const subFilters = value.map((v: Record<string, unknown>) => convertFilter(v)).filter(Boolean) as FilterExpression[];
+      const subFilters = value
+        .map((v: Record<string, unknown>) => convertFilter(v))
+        .filter(Boolean) as FilterExpression[];
       if (subFilters.length > 0) {
         predicates.push({ and: subFilters });
       }
       continue;
     }
     if (key === 'OR' && Array.isArray(value)) {
-      const subFilters = value.map((v: Record<string, unknown>) => convertFilter(v)).filter(Boolean) as FilterExpression[];
+      const subFilters = value
+        .map((v: Record<string, unknown>) => convertFilter(v))
+        .filter(Boolean) as FilterExpression[];
       if (subFilters.length > 0) {
         predicates.push({ or: subFilters });
       }
@@ -132,7 +152,8 @@ function convertFilter(filter: Record<string, unknown> | undefined): FilterExpre
   return { and: predicates };
 }
 
-type SpiOperator = 'eq' | 'neq' | 'gt' | 'gte' | 'lt' | 'lte' | 'in' | 'contains' | 'startsWith' | 'exists';
+type SpiOperator =
+  'eq' | 'neq' | 'gt' | 'gte' | 'lt' | 'lte' | 'in' | 'contains' | 'startsWith' | 'exists';
 
 function mapFilterOp(op: string): SpiOperator | undefined {
   const mapping: Record<string, SpiOperator> = {
@@ -153,7 +174,9 @@ function mapFilterOp(op: string): SpiOperator | undefined {
 /**
  * Convert GraphQL orderBy input to SPI QueryOptions.orderBy.
  */
-function convertOrderBy(orderBy: Record<string, string> | undefined): { field: string; direction: 'asc' | 'desc' }[] | undefined {
+function convertOrderBy(
+  orderBy: Record<string, string> | undefined,
+): { field: string; direction: 'asc' | 'desc' }[] | undefined {
   if (!orderBy) return undefined;
   const result: { field: string; direction: 'asc' | 'desc' }[] = [];
   for (const [field, dir] of Object.entries(orderBy)) {
@@ -177,7 +200,11 @@ function extractFilterFields(filter: FilterExpression | undefined): Set<string> 
       fields.add((expr as { field: string }).field);
       return;
     }
-    const logical = expr as { and?: FilterExpression[]; or?: FilterExpression[]; not?: FilterExpression };
+    const logical = expr as {
+      and?: FilterExpression[];
+      or?: FilterExpression[];
+      not?: FilterExpression;
+    };
     if (logical.and) {
       for (const sub of logical.and) walk(sub);
     }
@@ -325,7 +352,9 @@ function generateLinkFieldResolvers(
               link.type,
               links.map((l) => linkToGraphQL(l, linkTypeDef)),
             )
-            .map((r: RedactionResult<Record<string, unknown>>) => r.data as Record<string, unknown>);
+            .map(
+              (r: RedactionResult<Record<string, unknown>>) => r.data as Record<string, unknown>,
+            );
           return isList ? mapped : (mapped[0] ?? null);
         }
 
@@ -360,9 +389,10 @@ function generateLinkFieldResolvers(
             gqlObj,
           );
           gqlObj = redacted.data as Record<string, unknown>;
-          gqlObj._redactedFields = redacted._redactedFields.length > 0 ? redacted._redactedFields : null;
+          gqlObj._redactedFields =
+            redacted._redactedFields.length > 0 ? redacted._redactedFields : null;
 
-          if (deps.consentService) {
+          if (deps.consentService && !deps.consentExemptTypes?.has(targetTypeName)) {
             const consentResult = await deps.consentService.checkSingleObject(
               gqlObj,
               targetId,
@@ -512,10 +542,11 @@ function generateQueryResolvers(
         gqlObj,
       );
       gqlObj = redacted.data as Record<string, unknown>;
-      gqlObj._redactedFields = redacted._redactedFields.length > 0 ? redacted._redactedFields : null;
+      gqlObj._redactedFields =
+        redacted._redactedFields.length > 0 ? redacted._redactedFields : null;
 
       // e. Consent filtering (single object)
-      if (deps.consentService) {
+      if (deps.consentService && !deps.consentExemptTypes?.has(typeName)) {
         const consentResult = await deps.consentService.checkSingleObject(
           gqlObj,
           args.id,
@@ -561,11 +592,17 @@ function generateQueryResolvers(
       // Build filter: combine user filter with authorization filter
       // The primary field (e.g. id) is stored as _id; see mapPrimaryField.
       const converted = convertFilter(args.filter);
-      const userFilter = converted ? mapPrimaryField(converted, obj.fields.find(isPrimaryField)?.name) : undefined;
+      const userFilter = converted
+        ? mapPrimaryField(converted, obj.fields.find(isPrimaryField)?.name)
+        : undefined;
 
       // SEC-14: Validate filter/sort fields against redacted fields
       // Prevents users from inferring hidden field values via predicate leakage.
-      const visibleFields = deps.authorizationService.getVisibleFields(user.id, user.roles, typeName);
+      const visibleFields = deps.authorizationService.getVisibleFields(
+        user.id,
+        user.roles,
+        typeName,
+      );
       const orderByFields = args.orderBy ? Object.keys(args.orderBy) : [];
       const violations = validateQueryFields(
         // The names the client sent (before the primary-field mapping).
@@ -587,10 +624,14 @@ function generateQueryResolvers(
       // Extract IDs from authorization results (format: "type:id").
       // Dev stub returns ['*'] sentinel meaning "all objects authorized".
       const allAuthorized = allowedObjects.length === 1 && allowedObjects[0] === '*';
-      const allowedIds = allAuthorized ? [] : allowedObjects.map((o: string) => {
-        const parts = o.split(':');
-        return parts[parts.length - 1];
-      }).filter((id): id is string => id !== undefined && id !== '');
+      const allowedIds = allAuthorized
+        ? []
+        : allowedObjects
+            .map((o: string) => {
+              const parts = o.split(':');
+              return parts[parts.length - 1];
+            })
+            .filter((id): id is string => id !== undefined && id !== '');
 
       // SEC-11: If no objects are authorized, return empty connection immediately
       if (!allAuthorized && allowedIds.length === 0) {
@@ -608,7 +649,11 @@ function generateQueryResolvers(
         };
         combinedFilter = userFilter ? { and: [idFilter, userFilter] } : idFilter;
       } else {
-        const passThrough: FilterExpression = { field: '_deleted_at', operator: 'exists', value: false };
+        const passThrough: FilterExpression = {
+          field: '_deleted_at',
+          operator: 'exists',
+          value: false,
+        };
         combinedFilter = userFilter ? { and: [passThrough, userFilter] } : passThrough;
       }
 
@@ -633,12 +678,12 @@ function generateQueryResolvers(
       let items: Record<string, unknown>[];
       let totalCount: number;
 
-      if (deps.consentService) {
+      if (deps.consentService && !deps.consentExemptTypes?.has(typeName)) {
         // Consent removes records, so filter BEFORE slicing the page (see
         // consent-pagination.ts) — DB-pagination then consent drops drifts
         // totalCount/hasNextPage and can hide later pages.
         const getPrimaryId = (item: Record<string, unknown>) => {
-          const primaryField = obj.fields.find(f => isPrimaryField(f));
+          const primaryField = obj.fields.find((f) => isPrimaryField(f));
           return String(item[primaryField?.name ?? 'id'] ?? '');
         };
         const result = await paginateWithConsent<OntologyObject, Record<string, unknown>>(
@@ -646,14 +691,27 @@ function generateQueryResolvers(
           limit,
           async (windowLimit) => {
             const scan = await deps.objectManager.query(
-              typeName, combinedFilter, { limit: windowLimit, offset: 0, orderBy: mapPrimarySort(convertOrderBy(args.orderBy), obj.fields.find(isPrimaryField)?.name) }, requestContext,
+              typeName,
+              combinedFilter,
+              {
+                limit: windowLimit,
+                offset: 0,
+                orderBy: mapPrimarySort(
+                  convertOrderBy(args.orderBy),
+                  obj.fields.find(isPrimaryField)?.name,
+                ),
+              },
+              requestContext,
             );
             return { items: scan.items, total: scan.totalCount };
           },
           async (raw) => {
             const consentResult = await deps.consentService!.filterList(
-              mapAndRedact(raw), getPrimaryId, DEFAULT_CONSENT_PURPOSE as DataPurpose,
-              user.id, requestContext.tenantId,
+              mapAndRedact(raw),
+              getPrimaryId,
+              DEFAULT_CONSENT_PURPOSE as DataPurpose,
+              user.id,
+              requestContext.tenantId,
             );
             return consentResult.edges as Record<string, unknown>[];
           },
@@ -666,7 +724,17 @@ function generateQueryResolvers(
           : result.totalCount;
       } else {
         const page = await deps.objectManager.query(
-          typeName, combinedFilter, { limit, offset, orderBy: mapPrimarySort(convertOrderBy(args.orderBy), obj.fields.find(isPrimaryField)?.name) }, requestContext,
+          typeName,
+          combinedFilter,
+          {
+            limit,
+            offset,
+            orderBy: mapPrimarySort(
+              convertOrderBy(args.orderBy),
+              obj.fields.find(isPrimaryField)?.name,
+            ),
+          },
+          requestContext,
         );
         items = mapAndRedact(page.items);
         totalCount = page.totalCount;
@@ -699,23 +767,26 @@ async function resolveAllowedIds(
   if (allowedObjects.length === 1 && allowedObjects[0] === '*') {
     return ['*'];
   }
-  return allowedObjects.map((o: string) => {
-    const parts = o.split(':');
-    return parts[parts.length - 1];
-  }).filter((id): id is string => id !== undefined && id !== '');
+  return allowedObjects
+    .map((o: string) => {
+      const parts = o.split(':');
+      return parts[parts.length - 1];
+    })
+    .filter((id): id is string => id !== undefined && id !== '');
 }
 
 /**
  * Build a combined filter that restricts to authorized IDs + optional user filter.
  * When allowedIds is ['*'] (dev stub), skip the ID restriction.
  */
-function buildAuthFilter(
-  allowedIds: string[],
-  userFilter?: FilterExpression,
-): FilterExpression {
+function buildAuthFilter(allowedIds: string[], userFilter?: FilterExpression): FilterExpression {
   const allAuthorized = allowedIds.length === 1 && allowedIds[0] === '*';
   if (allAuthorized) {
-    const passThrough: FilterExpression = { field: '_deleted_at', operator: 'exists', value: false };
+    const passThrough: FilterExpression = {
+      field: '_deleted_at',
+      operator: 'exists',
+      value: false,
+    };
     return userFilter ? { and: [passThrough, userFilter] } : passThrough;
   }
   const idFilter: FilterExpression = {
@@ -758,14 +829,18 @@ function generateAggregateResolver(
 
       // Field-level authorization: reject aggregation over redacted fields
       // Check aggregate fields, groupBy, and filter predicates
-      const visibleFields = deps.authorizationService.getVisibleFields(user.id, user.roles, typeName);
+      const visibleFields = deps.authorizationService.getVisibleFields(
+        user.id,
+        user.roles,
+        typeName,
+      );
       if (visibleFields) {
         const allRequestedFields = [
-          ...args.fields.filter(f => f.field !== '*').map(f => f.field),
+          ...args.fields.filter((f) => f.field !== '*').map((f) => f.field),
           ...(args.groupBy ?? []),
           ...collectGraphQLFilterFields(args.filter),
         ];
-        const blocked = allRequestedFields.filter(f => !visibleFields.has(f));
+        const blocked = allRequestedFields.filter((f) => !visibleFields.has(f));
         if (blocked.length > 0) {
           throw createOpenFoundryError({
             code: 'FORBIDDEN',
@@ -780,7 +855,9 @@ function generateAggregateResolver(
       // Convert GraphQL filter to SPI filter and combine with auth filter
       // The primary field (e.g. id) is stored as _id; see mapPrimaryField.
       const converted = convertFilter(args.filter);
-      const userFilter = converted ? mapPrimaryField(converted, obj.fields.find(isPrimaryField)?.name) : undefined;
+      const userFilter = converted
+        ? mapPrimaryField(converted, obj.fields.find(isPrimaryField)?.name)
+        : undefined;
       const combinedFilter = buildAuthFilter(allowedIds, userFilter);
 
       // Convert GraphQL aggregate fields to SPI AggregateField[]
@@ -848,10 +925,16 @@ function generateSearchResolver(
       // Convert GraphQL filter to SPI filter and combine with auth filter
       // The primary field (e.g. id) is stored as _id; see mapPrimaryField.
       const converted = convertFilter(args.filter);
-      const userFilter = converted ? mapPrimaryField(converted, obj.fields.find(isPrimaryField)?.name) : undefined;
+      const userFilter = converted
+        ? mapPrimaryField(converted, obj.fields.find(isPrimaryField)?.name)
+        : undefined;
 
       // SEC-14: Validate search/filter fields against redacted fields
-      const visibleFields = deps.authorizationService.getVisibleFields(user.id, user.roles, typeName);
+      const visibleFields = deps.authorizationService.getVisibleFields(
+        user.id,
+        user.roles,
+        typeName,
+      );
       const searchFieldViolations = validateQueryFields(
         // The names the client sent (before the primary-field mapping).
         extractFilterFields(converted),
@@ -862,7 +945,11 @@ function generateSearchResolver(
       // Also validate explicitly requested search fields
       if (args.fields && visibleFields) {
         searchFieldViolations.push(
-          ...restrictedSearchFieldNames(args.fields, visibleFields, obj.fields.find(isPrimaryField)?.name),
+          ...restrictedSearchFieldNames(
+            args.fields,
+            visibleFields,
+            obj.fields.find(isPrimaryField)?.name,
+          ),
         );
       }
       if (searchFieldViolations.length > 0) {
@@ -896,11 +983,17 @@ function generateSearchResolver(
       type Hit = { object: OntologyObject; score: number };
       type ShapedHit = { node: Record<string, unknown>; score: number };
       const searchWith = (l: number, o: number): SearchQuery => ({
-        query: args.query, fields: searchFields, filter: combinedFilter, limit: l, offset: o,
+        query: args.query,
+        fields: searchFields,
+        filter: combinedFilter,
+        limit: l,
+        offset: o,
       });
       const mapHits = (rawHits: Hit[]): ShapedHit[] => {
         const redacted = deps.authorizationService.redactFieldsBatch(
-          user.id, user.roles, typeName,
+          user.id,
+          user.roles,
+          typeName,
           rawHits.map((h) => objectToGraphQL(h.object, obj)),
         );
         return redacted.map((r: RedactionResult<Record<string, unknown>>, i: number) => {
@@ -915,22 +1008,29 @@ function generateSearchResolver(
       let totalCount: number;
       let hasNextPage: boolean;
 
-      if (deps.consentService) {
+      if (deps.consentService && !deps.consentExemptTypes?.has(typeName)) {
         const getPrimaryId = (hit: ShapedHit) => {
-          const primaryField = obj.fields.find(f => isPrimaryField(f));
+          const primaryField = obj.fields.find((f) => isPrimaryField(f));
           return String(hit.node[primaryField?.name ?? 'id'] ?? '');
         };
         const result = await paginateWithConsent<Hit, ShapedHit>(
           offset,
           limit,
           async (windowLimit) => {
-            const r = await deps.objectManager.search(typeName, searchWith(windowLimit, 0), requestContext);
+            const r = await deps.objectManager.search(
+              typeName,
+              searchWith(windowLimit, 0),
+              requestContext,
+            );
             return { items: r.hits as Hit[], total: r.totalCount };
           },
           async (rawHits) => {
             const consentResult = await deps.consentService!.filterList(
-              mapHits(rawHits), getPrimaryId, DEFAULT_CONSENT_PURPOSE as DataPurpose,
-              user.id, requestContext.tenantId,
+              mapHits(rawHits),
+              getPrimaryId,
+              DEFAULT_CONSENT_PURPOSE as DataPurpose,
+              user.id,
+              requestContext.tenantId,
             );
             return consentResult.edges as ShapedHit[];
           },
@@ -939,7 +1039,11 @@ function generateSearchResolver(
         totalCount = result.totalCount;
         hasNextPage = result.hasNextPage;
       } else {
-        const r = await deps.objectManager.search(typeName, searchWith(limit, offset), requestContext);
+        const r = await deps.objectManager.search(
+          typeName,
+          searchWith(limit, offset),
+          requestContext,
+        );
         hits = mapHits(r.hits as Hit[]);
         totalCount = r.totalCount;
         hasNextPage = offset + hits.length < totalCount;
@@ -982,17 +1086,19 @@ function generateMutationResolver(
       // Patient), check consent for that subject under the default purpose.
       const subjectTypes = deps.consentSubjectTypes ?? DEFAULT_CONSENT_SUBJECT_TYPES;
       const subjectParam = action.fields.find(
-        f => isParamField(f) && subjectTypes.includes(f.type.name),
+        (f) => isParamField(f) && subjectTypes.includes(f.type.name),
       );
       const consentSubjectId = subjectParam
         ? String(args.input[subjectParam.name] ?? '')
         : undefined;
       const actionCtx: ActionContext = {
         requestContext,
-        ...(consentSubjectId ? {
-          consentPurpose: DEFAULT_CONSENT_PURPOSE,
-          consentSubjectId,
-        } : {}),
+        ...(consentSubjectId
+          ? {
+              consentPurpose: DEFAULT_CONSENT_PURPOSE,
+              consentSubjectId,
+            }
+          : {}),
       };
 
       // Resolve manifest from registry — fail closed if not found
@@ -1001,7 +1107,12 @@ function generateMutationResolver(
         return {
           success: false,
           actionId: `err_${Date.now().toString(36)}`,
-          errors: [{ code: 'MANIFEST_NOT_FOUND', message: `No manifest registered for action "${action.name}"` }],
+          errors: [
+            {
+              code: 'MANIFEST_NOT_FOUND',
+              message: `No manifest registered for action "${action.name}"`,
+            },
+          ],
           affectedObjects: [],
         };
       }
@@ -1023,7 +1134,7 @@ function generateMutationResolver(
         success: result.success,
         actionId: result.actionId,
         errors: result.errors.length > 0 ? result.errors : null,
-        affectedObjects: result.affectedObjects.map(o => ({
+        affectedObjects: result.affectedObjects.map((o) => ({
           typeName: o.type,
           id: o.id,
           changeType: o.changeType.toUpperCase(),
@@ -1056,7 +1167,11 @@ function generateSubscriptionResolvers(
 
 function generateAvailableToolsResolver(
   schema: ParsedSchema,
-): (_parent: unknown, args: { filter?: { kind?: string; tags?: string[] } }, _ctx: ResolverContext) => unknown[] {
+): (
+  _parent: unknown,
+  args: { filter?: { kind?: string; tags?: string[] } },
+  _ctx: ResolverContext,
+) => unknown[] {
   // Pre-build tool descriptors from action types
   const tools = schema.actionTypes.map((action) => {
     // Build JSON Schema for parameters from @param fields
@@ -1107,11 +1222,11 @@ function generateAvailableToolsResolver(
     let filtered = tools;
 
     if (args.filter?.kind) {
-      filtered = filtered.filter(t => t.kind === args.filter!.kind);
+      filtered = filtered.filter((t) => t.kind === args.filter!.kind);
     }
     if (args.filter?.tags && args.filter.tags.length > 0) {
       const filterTags = new Set(args.filter.tags);
-      filtered = filtered.filter(t => t.tags.some((tag: string) => filterTags.has(tag)));
+      filtered = filtered.filter((t) => t.tags.some((tag: string) => filterTags.has(tag)));
     }
 
     return filtered;
@@ -1120,10 +1235,7 @@ function generateAvailableToolsResolver(
 
 // ─── Object Set resolvers ───
 
-function generateObjectSetResolvers(
-  resolvers: ResolverMap,
-  deps: ApiDependencies,
-): void {
+function generateObjectSetResolvers(resolvers: ResolverMap, deps: ApiDependencies): void {
   // Query: objectSet(id: ID!): ObjectSet
   resolvers['Query']!['objectSet'] = async (
     _parent: unknown,
@@ -1176,7 +1288,8 @@ function generateObjectSetResolvers(
           description: args.input['description'] as string | undefined,
           objectType: args.input['objectType'] as string,
           filter: args.input['filter'] as FilterExpression | undefined,
-          orderBy: args.input['orderBy'] as { field: string; direction: 'asc' | 'desc' }[] | undefined,
+          orderBy: args.input['orderBy'] as
+            { field: string; direction: 'asc' | 'desc' }[] | undefined,
           limit: args.input['limit'] as number | undefined,
           aggregation: args.input['aggregation'] as AggregateQuery | undefined,
           isPublic: (args.input['isPublic'] as boolean) ?? false,
@@ -1207,7 +1320,15 @@ function generateObjectSetResolvers(
           traceId: ctx.requestContext.traceId,
         });
       }
-      const ALLOWED_UPDATE_FIELDS = new Set(['name', 'description', 'filter', 'orderBy', 'limit', 'aggregation', 'isPublic']);
+      const ALLOWED_UPDATE_FIELDS = new Set([
+        'name',
+        'description',
+        'filter',
+        'orderBy',
+        'limit',
+        'aggregation',
+        'isPublic',
+      ]);
       const updates: Record<string, unknown> = {};
       for (const [key, value] of Object.entries(args.input)) {
         if (value !== undefined && ALLOWED_UPDATE_FIELDS.has(key)) {
@@ -1257,10 +1378,13 @@ function generateCdmResolvers(resolvers: ResolverMap, deps: ApiDependencies): vo
     const message =
       (body as { error?: { message?: string } })?.error?.message ?? 'CDM request failed';
     const category: ErrorCategory =
-      status === 401 || status === 403 ? 'authorization'
-      : status === 404 ? 'not_found'
-      : status === 400 ? 'validation'
-      : 'system';
+      status === 401 || status === 403
+        ? 'authorization'
+        : status === 404
+          ? 'not_found'
+          : status === 400
+            ? 'validation'
+            : 'system';
     throw createOpenFoundryError({
       code: `CDM_${status}`,
       category,
@@ -1280,7 +1404,11 @@ function generateCdmResolvers(resolvers: ResolverMap, deps: ApiDependencies): vo
     ctx: ResolverContext,
   ) => {
     if (!OBJECT_SOURCE_TYPES.includes(args.sourceType)) {
-      throwForStatus(404, { error: { message: `CDM source type '${args.sourceType}' is not exposed.` } }, ctx.requestContext.traceId);
+      throwForStatus(
+        404,
+        { error: { message: `CDM source type '${args.sourceType}' is not exposed.` } },
+        ctx.requestContext.traceId,
+      );
     }
     const res = await handleObjectRead(deps, ctx.user, args.sourceType, args.id);
     if (res.status !== 200) throwForStatus(res.status, res.body, ctx.requestContext.traceId);
@@ -1294,7 +1422,11 @@ function generateCdmResolvers(resolvers: ResolverMap, deps: ApiDependencies): vo
     ctx: ResolverContext,
   ) => {
     if (!OBJECT_SOURCE_TYPES.includes(args.sourceType)) {
-      throwForStatus(404, { error: { message: `CDM source type '${args.sourceType}' is not exposed.` } }, ctx.requestContext.traceId);
+      throwForStatus(
+        404,
+        { error: { message: `CDM source type '${args.sourceType}' is not exposed.` } },
+        ctx.requestContext.traceId,
+      );
     }
     const res = await handleObjectList(deps, ctx.user, args.sourceType);
     if (res.status !== 200) throwForStatus(res.status, res.body, ctx.requestContext.traceId);
@@ -1324,32 +1456,30 @@ function generateCdmResolvers(resolvers: ResolverMap, deps: ApiDependencies): vo
  * /api/v1/relationships routes. Maps the structured result onto GraphQL errors.
  */
 function generateRelationshipResolvers(resolvers: ResolverMap, deps: ApiDependencies): void {
-  const run = (action: 'grant' | 'revoke') => async (
-    _parent: unknown,
-    args: { input: Record<string, unknown> },
-    ctx: ResolverContext,
-  ) => {
-    const { user, requestContext } = ctx;
-    const result = await applyRelationshipChange(
-      deps,
-      deps.grantAllowlist ?? new Map(),
-      action,
-      args.input,
-      { id: user.id, roles: user.roles },
-      requestContext.traceId,
-    );
-    if (!result.ok) {
-      throw createOpenFoundryError({
-        code: result.code ?? 'RELATIONSHIP_ERROR',
-        category: (result.category ?? 'system') as ErrorCategory,
-        message: result.message ?? 'Relationship change failed',
-        retryable: result.category === 'system',
-        traceId: requestContext.traceId,
-      });
-    }
-    const d = result.data!;
-    return { subject: d['subject'], relation: d['relation'], object: d['object'], ok: true };
-  };
+  const run =
+    (action: 'grant' | 'revoke') =>
+    async (_parent: unknown, args: { input: Record<string, unknown> }, ctx: ResolverContext) => {
+      const { user, requestContext } = ctx;
+      const result = await applyRelationshipChange(
+        deps,
+        deps.grantAllowlist ?? new Map(),
+        action,
+        args.input,
+        { id: user.id, roles: user.roles },
+        requestContext.traceId,
+      );
+      if (!result.ok) {
+        throw createOpenFoundryError({
+          code: result.code ?? 'RELATIONSHIP_ERROR',
+          category: (result.category ?? 'system') as ErrorCategory,
+          message: result.message ?? 'Relationship change failed',
+          retryable: result.category === 'system',
+          traceId: requestContext.traceId,
+        });
+      }
+      const d = result.data!;
+      return { subject: d['subject'], relation: d['relation'], object: d['object'], ok: true };
+    };
 
   resolvers['Mutation']!['grantRelationship'] = run('grant');
   resolvers['Mutation']!['revokeRelationship'] = run('revoke');
@@ -1367,8 +1497,11 @@ function generateConsentResolvers(resolvers: ResolverMap, deps: ApiDependencies)
   ) => {
     const { user, requestContext } = ctx;
     const result = await applyConsentRecord(
-      deps, args.input,
-      { id: user.id, roles: user.roles }, requestContext.tenantId, requestContext.traceId,
+      deps,
+      args.input,
+      { id: user.id, roles: user.roles },
+      requestContext.tenantId,
+      requestContext.traceId,
     );
     if (!result.ok) {
       throw createOpenFoundryError({

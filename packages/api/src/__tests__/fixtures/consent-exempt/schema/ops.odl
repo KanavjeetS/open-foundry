@@ -1,0 +1,21 @@
+extend schema @namespace(name: "test.consent", version: "0.1.0")
+
+type Invoice @objectType {
+  id: ID! @primary
+  invoiceNumber: String! @unique @indexed
+  amount: Int
+  status: String!
+}
+
+type Supplier @objectType {
+  id: ID! @primary
+  name: String! @searchable
+  country: String
+}
+
+type Employee @objectType {
+  id: ID! @primary
+  fullName: String! @sensitive
+  email: String @sensitive
+  department: String
+}

@@ -29,6 +29,12 @@ export interface ApiDependencies {
   authorizationService: AuthorizationService;
   authenticator: OidcAuthenticator;
   consentService?: ConsentService;
+  /**
+   * Object type names exempt from the consent check (union of pack.yaml
+   * `consent.exemptObjectTypes`). Exempt types are returned without a consent
+   * check; every other type keeps the consent behaviour. Absent → no exemptions.
+   */
+  consentExemptTypes?: ReadonlySet<string>;
   auditWriter?: AuditWriter;
   storage: StorageProvider;
   manifestRegistry?: ManifestRegistry;
@@ -148,8 +154,9 @@ export function resolveDefaultConsentPurpose(value: string | undefined): DataPur
  * purpose in its own vocabulary (e.g. `KYC`); the built-in default `DIRECT_CARE`
  * is the NHS-preset back-compat value. Resolved once at module load.
  */
-export const DEFAULT_CONSENT_PURPOSE: DataPurpose =
-  resolveDefaultConsentPurpose(process.env['DEFAULT_CONSENT_PURPOSE']);
+export const DEFAULT_CONSENT_PURPOSE: DataPurpose = resolveDefaultConsentPurpose(
+  process.env['DEFAULT_CONSENT_PURPOSE'],
+);
 
 /**
  * Object types whose presence as an action `@param` marks the action's consent

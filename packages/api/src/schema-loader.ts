@@ -23,7 +23,13 @@ import type { ParsedSchema, ObjectType, LinkType } from '@openfoundry/odl';
 import { parseActionManifest } from '@openfoundry/actions';
 import { logger } from './logger.js';
 import type { ActionManifest } from '@openfoundry/actions';
-import type { OntologySchema, ObjectTypeDefinition, LinkTypeDefinition, PropertyDefinition, IndexDefinition } from '@openfoundry/spi';
+import type {
+  OntologySchema,
+  ObjectTypeDefinition,
+  LinkTypeDefinition,
+  PropertyDefinition,
+  IndexDefinition,
+} from '@openfoundry/spi';
 import type { FieldPermissionConfig } from '@openfoundry/security';
 import type { ManifestRegistry } from './graphql/types.js';
 
@@ -49,6 +55,12 @@ interface PackManifest {
    * deployment is not forced to expose NHS-shaped endpoints.
    */
   capabilities?: string[];
+  /**
+   * Optional pack-level consent settings. `exemptObjectTypes` lists object types
+   * this pack defines that skip the consent check (returned unredacted, no
+   * consent record needed). Validated by readConsentExemptTypes().
+   */
+  consent?: unknown;
 }
 
 /** Connector manifest loaded from a domain pack. */
@@ -123,6 +135,11 @@ export interface LoadedSchema {
   connectorManifests: ConnectorManifest[];
   /** Seed manifests from pack seed/*.yaml files. */
   seedManifests: SeedManifest[];
+  /**
+   * Object type names exempt from the consent check, unioned across loaded packs
+   * (each pack's entries are validated against its own object types).
+   */
+  consentExemptTypes: ReadonlySet<string>;
 }
 
 // ---------------------------------------------------------------------------
@@ -162,14 +179,16 @@ function resolvePacksDir(): string {
  * Discover available pack names in the domain-packs directory.
  */
 function discoverPacks(packsDir: string): string[] {
-  return readdirSync(packsDir, { withFileTypes: true })
-    .filter(d => d.isDirectory() && existsSync(resolve(packsDir, d.name, 'pack.yaml')))
-    .map(d => d.name)
-    // Sort for deterministic discovery order: readdirSync order is
-    // filesystem-dependent, and the merged schema preserves pack order, so an
-    // unsorted list makes the same logical schema serialize differently across
-    // boots (spurious schema-registry versions).
-    .sort();
+  return (
+    readdirSync(packsDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && existsSync(resolve(packsDir, d.name, 'pack.yaml')))
+      .map((d) => d.name)
+      // Sort for deterministic discovery order: readdirSync order is
+      // filesystem-dependent, and the merged schema preserves pack order, so an
+      // unsorted list makes the same logical schema serialize differently across
+      // boots (spurious schema-registry versions).
+      .sort()
+  );
 }
 
 /**
@@ -180,7 +199,10 @@ function discoverPacks(packsDir: string): string[] {
 function resolveExtraDirs(): string[] {
   const raw = process.env['DOMAIN_PACKS_EXTRA_DIRS'];
   if (!raw) return [];
-  return raw.split(delimiter).map(s => s.trim()).filter(Boolean);
+  return raw
+    .split(delimiter)
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 /**
@@ -253,6 +275,43 @@ function readManifest(packDir: string): PackManifest {
 }
 
 /**
+ * Validate a pack's `consent.exemptObjectTypes` and return the exempt type names.
+ *
+ * Fail-closed at boot: a malformed block, a non-list, a non-string entry, or a
+ * name the pack does not define in its own ODL is a load error. Exemptions are
+ * per pack, so a pack cannot exempt another pack's object types.
+ */
+function readConsentExemptTypes(
+  manifest: PackManifest,
+  ownObjectTypes: ReadonlySet<string>,
+): string[] {
+  const packName = manifest.name;
+  const consent = manifest.consent;
+  if (consent === undefined || consent === null) return [];
+  if (typeof consent !== 'object' || Array.isArray(consent)) {
+    throw new Error(
+      `Schema loader: pack '${packName}' has an invalid consent block: expected an object`,
+    );
+  }
+  const list = (consent as Record<string, unknown>)['exemptObjectTypes'];
+  if (list === undefined || list === null) return [];
+  if (!Array.isArray(list) || list.some((t) => typeof t !== 'string')) {
+    throw new Error(
+      `Schema loader: pack '${packName}' consent.exemptObjectTypes must be a list of object type names`,
+    );
+  }
+  for (const typeName of list as string[]) {
+    if (!ownObjectTypes.has(typeName)) {
+      throw new Error(
+        `Schema loader: pack '${packName}' consent.exemptObjectTypes names '${typeName}', ` +
+          `which is not an object type defined in that pack's schema`,
+      );
+    }
+  }
+  return [...new Set(list as string[])];
+}
+
+/**
  * Load ODL source from a single domain pack.
  * Reads all schema files listed in pack.yaml, concatenates them,
  * and strips duplicate namespace directives (keeping only the first).
@@ -261,13 +320,11 @@ function loadPackOdl(packDir: string, manifest: PackManifest): string {
   const schemaFiles = manifest.schema ?? [];
   if (schemaFiles.length === 0) return '';
 
-  const sources = schemaFiles.map(f => readFileSync(resolve(packDir, f), 'utf-8'));
+  const sources = schemaFiles.map((f) => readFileSync(resolve(packDir, f), 'utf-8'));
 
   // Keep namespace directive only from the first file
   const first = sources[0];
-  const rest = sources.slice(1).map(s =>
-    s.replace(/^extend schema @namespace\([^)]+\)\s*/m, ''),
-  );
+  const rest = sources.slice(1).map((s) => s.replace(/^extend schema @namespace\([^)]+\)\s*/m, ''));
   return [first, ...rest].join('\n\n');
 }
 
@@ -298,7 +355,7 @@ function loadPackActions(
       manifests.set(result.manifest.action, result.manifest);
     } else {
       // Structural errors are fatal — manifest must parse correctly
-      const errors = result.errors.map(e => e.message).join('; ');
+      const errors = result.errors.map((e) => e.message).join('; ');
       throw new Error(`Schema loader: action manifest '${file}' is invalid: ${errors}`);
     }
   }
@@ -324,11 +381,13 @@ function loadPackFieldPermissions(
     if (!entry || typeof entry !== 'object') continue;
     const e = entry as Record<string, unknown>;
     const objectType = e['objectType'];
-    const alwaysVisible = Array.isArray(e['alwaysVisible']) ? e['alwaysVisible'] as string[] : [];
+    const alwaysVisible = Array.isArray(e['alwaysVisible']) ? (e['alwaysVisible'] as string[]) : [];
     const fieldsByRelation: Record<string, string[]> = {};
 
     if (e['fieldsByRelation'] && typeof e['fieldsByRelation'] === 'object') {
-      for (const [relation, fields] of Object.entries(e['fieldsByRelation'] as Record<string, unknown>)) {
+      for (const [relation, fields] of Object.entries(
+        e['fieldsByRelation'] as Record<string, unknown>,
+      )) {
         if (Array.isArray(fields)) {
           fieldsByRelation[relation] = fields as string[];
         }
@@ -346,11 +405,7 @@ function loadPackFieldPermissions(
  * Reads each file listed in pack.yaml permissions: that ends in .fga.
  * Returns raw DSL strings for merging with the auto-generated model.
  */
-function loadPackPermissions(
-  packDir: string,
-  manifest: PackManifest,
-  overrides: string[],
-): void {
+function loadPackPermissions(packDir: string, manifest: PackManifest, overrides: string[]): void {
   const permFiles = manifest.permissions ?? [];
   for (const file of permFiles) {
     if (!file.endsWith('.fga')) continue;
@@ -385,7 +440,9 @@ function loadPackConnectors(
     const content = readFileSync(filePath, 'utf-8');
     const parsed = parseYaml(content);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      logger.warn(`Schema loader: connector file '${file}' in ${packDir} is not a valid YAML object, skipping`);
+      logger.warn(
+        `Schema loader: connector file '${file}' in ${packDir} is not a valid YAML object, skipping`,
+      );
       continue;
     }
     const config = parsed as Record<string, unknown>;
@@ -402,11 +459,7 @@ function loadPackConnectors(
  * Load seed YAML files from a domain pack.
  * Each seed file contains `objects:` and/or `links:` arrays.
  */
-function loadPackSeeds(
-  packDir: string,
-  manifest: PackManifest,
-  seeds: SeedManifest[],
-): void {
+function loadPackSeeds(packDir: string, manifest: PackManifest, seeds: SeedManifest[]): void {
   const seedFiles = manifest.seed ?? [];
   for (const file of seedFiles) {
     const filePath = resolve(packDir, file);
@@ -417,7 +470,9 @@ function loadPackSeeds(
     const content = readFileSync(filePath, 'utf-8');
     const parsed = parseYaml(content);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      logger.warn(`Schema loader: seed file '${file}' in ${packDir} is not a valid YAML object, skipping`);
+      logger.warn(
+        `Schema loader: seed file '${file}' in ${packDir} is not a valid YAML object, skipping`,
+      );
       continue;
     }
     const raw = parsed as Record<string, unknown>;
@@ -426,12 +481,19 @@ function loadPackSeeds(
 
     if (Array.isArray(raw['objects'])) {
       for (const obj of raw['objects']) {
-        if (obj && typeof obj === 'object' && typeof (obj as Record<string, unknown>)['type'] === 'string') {
+        if (
+          obj &&
+          typeof obj === 'object' &&
+          typeof (obj as Record<string, unknown>)['type'] === 'string'
+        ) {
           const o = obj as Record<string, unknown>;
           objects.push({
             type: o['type'] as string,
             ref: typeof o['ref'] === 'string' ? o['ref'] : undefined,
-            fields: (o['fields'] && typeof o['fields'] === 'object' ? o['fields'] : {}) as Record<string, unknown>,
+            fields: (o['fields'] && typeof o['fields'] === 'object' ? o['fields'] : {}) as Record<
+              string,
+              unknown
+            >,
           });
         }
       }
@@ -441,12 +503,17 @@ function loadPackSeeds(
       for (const lnk of raw['links']) {
         if (lnk && typeof lnk === 'object') {
           const l = lnk as Record<string, unknown>;
-          if (typeof l['type'] === 'string' && typeof l['from'] === 'string' && typeof l['to'] === 'string') {
+          if (
+            typeof l['type'] === 'string' &&
+            typeof l['from'] === 'string' &&
+            typeof l['to'] === 'string'
+          ) {
             links.push({
               type: l['type'] as string,
               from: l['from'] as string,
               to: l['to'] as string,
-              fields: (l['fields'] && typeof l['fields'] === 'object' ? l['fields'] : undefined) as Record<string, unknown> | undefined,
+              fields: (l['fields'] && typeof l['fields'] === 'object' ? l['fields'] : undefined) as
+                Record<string, unknown> | undefined,
             });
           }
         }
@@ -532,18 +599,15 @@ function validatePackDependencies(manifests: PackManifest[]): void {
  * Validate field permission configs against the merged schema.
  * Warns on invalid object types or field names to catch config drift early.
  */
-function validateFieldPermissions(
-  configs: FieldPermissionConfig[],
-  schema: ParsedSchema,
-): void {
-  const objectTypes = new Map(schema.objectTypes.map(o => [o.name, o]));
+function validateFieldPermissions(configs: FieldPermissionConfig[], schema: ParsedSchema): void {
+  const objectTypes = new Map(schema.objectTypes.map((o) => [o.name, o]));
 
   for (const config of configs) {
     const objType = objectTypes.get(config.objectType);
     if (!objType) {
       logger.warn(
         `Field permissions: unknown object type "${config.objectType}". ` +
-        `Known types: ${[...objectTypes.keys()].join(', ')}`,
+          `Known types: ${[...objectTypes.keys()].join(', ')}`,
       );
       continue;
     }
@@ -551,11 +615,11 @@ function validateFieldPermissions(
     // Collect stored fields eligible for object-field redaction.
     const storedFields = new Set<string>();
     for (const field of objType.fields) {
-      if (field.directives.some(d => d.kind === 'primary')) {
+      if (field.directives.some((d) => d.kind === 'primary')) {
         storedFields.add('id'); // primary maps to 'id' in API
         continue;
       }
-      if (field.directives.some(d => d.kind === 'link' || d.kind === 'computed')) continue;
+      if (field.directives.some((d) => d.kind === 'link' || d.kind === 'computed')) continue;
       storedFields.add(field.name);
     }
 
@@ -564,7 +628,7 @@ function validateFieldPermissions(
       if (f !== 'id' && !storedFields.has(f)) {
         logger.warn(
           `Field permissions [${config.objectType}]: alwaysVisible field "${f}" is not a stored field eligible for redaction. ` +
-          `Valid: ${[...storedFields].join(', ')}`,
+            `Valid: ${[...storedFields].join(', ')}`,
         );
       }
     }
@@ -575,7 +639,7 @@ function validateFieldPermissions(
         if (!storedFields.has(f)) {
           logger.warn(
             `Field permissions [${config.objectType}].${relation}: field "${f}" is not a stored field eligible for redaction. ` +
-            `Valid: ${[...storedFields].join(', ')}`,
+              `Valid: ${[...storedFields].join(', ')}`,
           );
         }
       }
@@ -667,11 +731,11 @@ function convertObjectType(objType: ObjectType): ObjectTypeDefinition {
 
   for (const field of objType.fields) {
     // Skip 'id' — handled as system column _id
-    if (field.directives.some(d => d.kind === 'primary')) continue;
+    if (field.directives.some((d) => d.kind === 'primary')) continue;
     // Skip computed fields — not stored
-    if (field.directives.some(d => d.kind === 'computed')) continue;
+    if (field.directives.some((d) => d.kind === 'computed')) continue;
     // Skip @link virtual fields — resolved at query time
-    if (field.directives.some(d => d.kind === 'link')) continue;
+    if (field.directives.some((d) => d.kind === 'link')) continue;
 
     properties.push({
       name: field.name,
@@ -680,9 +744,9 @@ function convertObjectType(objType: ObjectType): ObjectTypeDefinition {
     });
 
     // Extract index definitions from directives
-    const hasUnique = field.directives.some(d => d.kind === 'unique');
-    const hasIndexed = field.directives.some(d => d.kind === 'indexed');
-    const hasSearchable = field.directives.some(d => d.kind === 'searchable');
+    const hasUnique = field.directives.some((d) => d.kind === 'unique');
+    const hasIndexed = field.directives.some((d) => d.kind === 'indexed');
+    const hasSearchable = field.directives.some((d) => d.kind === 'searchable');
 
     if (hasUnique) {
       indexes.push({ field: field.name, indexType: 'BTREE', unique: true });
@@ -705,7 +769,7 @@ function convertObjectType(objType: ObjectType): ObjectTypeDefinition {
  * Convert a ParsedSchema LinkType to an SPI LinkTypeDefinition.
  */
 function convertLinkType(linkType: LinkType): LinkTypeDefinition {
-  const properties: PropertyDefinition[] = linkType.fields.map(f => ({
+  const properties: PropertyDefinition[] = linkType.fields.map((f) => ({
     name: f.name,
     type: mapFieldType(f.type.name),
     required: f.type.nonNull,
@@ -768,7 +832,7 @@ export async function loadDomainPacks(
       if (packMap.has(name)) {
         logger.warn(
           `Schema loader: pack '${name}' from ${packDir} skipped — ` +
-          `already discovered at ${packMap.get(name)}`,
+            `already discovered at ${packMap.get(name)}`,
         );
       } else {
         packMap.set(name, packDir);
@@ -781,7 +845,7 @@ export async function loadDomainPacks(
   // Determine which packs to load
   let names: string[];
   if (packNames && packNames.length > 0) {
-    names = packNames.filter(n => packMap.has(n));
+    names = packNames.filter((n) => packMap.has(n));
     for (const n of packNames) {
       if (!packMap.has(n)) {
         logger.warn(`Schema loader: requested pack '${n}' not found in any pack directory`);
@@ -792,7 +856,7 @@ export async function loadDomainPacks(
   }
 
   // Ensure 'core' is loaded first
-  names = names.filter(n => n !== 'core');
+  names = names.filter((n) => n !== 'core');
   if (packMap.has('core')) {
     names = ['core', ...names];
   }
@@ -806,6 +870,7 @@ export async function loadDomainPacks(
   const permissionOverrides: string[] = [];
   const connectorManifests: ConnectorManifest[] = [];
   const seedManifests: SeedManifest[] = [];
+  const consentExemptTypes = new Set<string>();
 
   for (const name of names) {
     const packDir = packMap.get(name)!;
@@ -819,6 +884,7 @@ export async function loadDomainPacks(
     packDirs.push(packDir);
 
     let typeCounts = { objectTypes: 0, linkTypes: 0, actionTypes: 0, enums: 0 };
+    let ownObjectTypes = new Set<string>();
     const odlSource = loadPackOdl(packDir, manifest);
     if (odlSource.trim()) {
       try {
@@ -829,6 +895,7 @@ export async function loadDomainPacks(
           actionTypes: parsed.actionTypes.length,
           enums: parsed.enums.length,
         };
+        ownObjectTypes = new Set(parsed.objectTypes.map((t) => t.name));
         parsedSchemas.push(parsed);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -836,6 +903,11 @@ export async function loadDomainPacks(
       }
     }
     packInfos.push({ manifest, packDir, external: externalPacks.has(name), typeCounts });
+
+    // Pack-level consent exemptions (validated against this pack's own object types)
+    for (const typeName of readConsentExemptTypes(manifest, ownObjectTypes)) {
+      consentExemptTypes.add(typeName);
+    }
 
     // Load field permission configurations
     loadPackFieldPermissions(packDir, manifest, fieldPermissions);
@@ -869,7 +941,7 @@ export async function loadDomainPacks(
   if (missingManifests.length > 0) {
     throw new Error(
       `Schema loader: actionTypes defined in ODL but missing YAML manifests: ${missingManifests.join(', ')}. ` +
-      `Each @actionType must have a corresponding action manifest.`,
+        `Each @actionType must have a corresponding action manifest.`,
     );
   }
 
@@ -881,7 +953,9 @@ export async function loadDomainPacks(
 
   // Build a ManifestRegistry from loaded action manifests
   const manifestRegistry: ManifestRegistry = {
-    get(actionName: string) { return actionManifests.get(actionName); },
+    get(actionName: string) {
+      return actionManifests.get(actionName);
+    },
   };
 
   return {
@@ -894,5 +968,6 @@ export async function loadDomainPacks(
     permissionOverrides,
     connectorManifests,
     seedManifests,
+    consentExemptTypes,
   };
 }

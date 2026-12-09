@@ -1,0 +1,12 @@
+name: consent-exempt
+version: 0.1.0
+namespace: test.consent
+description: "Consent exemption fixture: business object types exempt, personal data type not"
+
+schema:
+  - schema/ops.odl
+
+consent:
+  exemptObjectTypes:
+    - Invoice
+    - Supplier

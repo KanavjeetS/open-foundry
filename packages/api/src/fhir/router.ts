@@ -20,11 +20,7 @@
 import type { OntologyObject, FilterExpression, FieldPredicate } from '@openfoundry/spi';
 import { DataPurpose } from '@openfoundry/spi';
 import type { ApiDependencies, AuthenticatedUserInfo } from '../graphql/types.js';
-import type {
-  FhirResource,
-  FhirBundle,
-  FhirOperationOutcome,
-} from './types.js';
+import type { FhirResource, FhirBundle, FhirOperationOutcome } from './types.js';
 import { mapPatientToFhir, mapEncounterToFhir } from './mappers.js';
 import { logger } from '../logger.js';
 import { getAllLinks } from '../utils.js';
@@ -44,7 +40,11 @@ export interface FhirRequest {
 export interface FhirResponse {
   status: number;
   headers: Record<string, string>;
-  body: FhirResource | FhirBundle | FhirOperationOutcome | { resourceType: string; [key: string]: unknown };
+  body:
+    | FhirResource
+    | FhirBundle
+    | FhirOperationOutcome
+    | { resourceType: string; [key: string]: unknown };
 }
 
 // ─── Configuration ───
@@ -99,7 +99,11 @@ export function createFhirRouter(config: FhirRouterConfig) {
         return handleEncounterSearch(deps, req, baseUrl);
 
       default:
-        return operationOutcome(404, 'not-found', `Resource type '${resourceType}' is not supported`);
+        return operationOutcome(
+          404,
+          'not-found',
+          `Resource type '${resourceType}' is not supported`,
+        );
     }
   };
 }
@@ -141,8 +145,8 @@ async function handlePatientRead(
       obj as unknown as Record<string, unknown>,
     );
 
-    // Consent check (if service available)
-    if (deps.consentService) {
+    // Consent check (if service available; skipped for an exempt Patient type)
+    if (deps.consentService && !deps.consentExemptTypes?.has('Patient')) {
       const consent = await deps.consentService.checkSingleObject(
         data,
         id,
@@ -163,7 +167,10 @@ async function handlePatientRead(
       body: patient,
     };
   } catch (err) {
-    logger.error({ err: err instanceof Error ? err.message : 'unknown' }, 'FHIR Patient read error');
+    logger.error(
+      { err: err instanceof Error ? err.message : 'unknown' },
+      'FHIR Patient read error',
+    );
     return operationOutcome(500, 'exception', 'Internal server error');
   }
 }
@@ -183,17 +190,29 @@ async function handlePatientSearch(
     // Build filter from FHIR search parameters
     const searchFilter = buildPatientFilter(req.query);
     if (!searchFilter) {
-      return operationOutcome(400, 'invalid', 'At least one search parameter is required (identifier, name, birthdate)');
+      return operationOutcome(
+        400,
+        'invalid',
+        'At least one search parameter is required (identifier, name, birthdate)',
+      );
     }
 
     // SEC-14: Validate search parameters against visible fields
     // Reject searches that filter on redacted fields (prevents inference attacks)
-    const visibleFields = deps.authorizationService.getVisibleFields(req.user.id, req.user.roles, 'Patient');
+    const visibleFields = deps.authorizationService.getVisibleFields(
+      req.user.id,
+      req.user.roles,
+      'Patient',
+    );
     if (visibleFields) {
       const searchedFields = extractSearchFilterFields(req.query);
-      const blocked = searchedFields.filter(f => !visibleFields.has(f));
+      const blocked = searchedFields.filter((f) => !visibleFields.has(f));
       if (blocked.length > 0) {
-        return operationOutcome(403, 'forbidden', `Cannot search on redacted fields: ${blocked.join(', ')}`);
+        return operationOutcome(
+          403,
+          'forbidden',
+          `Cannot search on redacted fields: ${blocked.join(', ')}`,
+        );
       }
     }
 
@@ -204,10 +223,12 @@ async function handlePatientSearch(
       'patient',
     );
 
-    const allowedIds = allowedObjects.map((o: string) => {
-      const parts = o.split(':');
-      return parts[parts.length - 1];
-    }).filter((id): id is string => id !== undefined && id !== '');
+    const allowedIds = allowedObjects
+      .map((o: string) => {
+        const parts = o.split(':');
+        return parts[parts.length - 1];
+      })
+      .filter((id): id is string => id !== undefined && id !== '');
 
     if (allowedIds.length === 0) {
       return {
@@ -241,7 +262,7 @@ async function handlePatientSearch(
     // Consent filtering — exclude patients that the user lacks consent for.
     // NOTE: Applied after pagination — see Encounter handler for details.
     let consentFiltered = redacted;
-    if (deps.consentService) {
+    if (deps.consentService && !deps.consentExemptTypes?.has('Patient')) {
       const consentResult = await deps.consentService.filterList(
         redacted.map((r: { data: Record<string, unknown> }) => r.data),
         (item: Record<string, unknown>) => String(item._id ?? item.id ?? ''),
@@ -249,7 +270,10 @@ async function handlePatientSearch(
         req.user.id,
         req.user.tenantId,
       );
-      consentFiltered = consentResult.edges.map((item: Record<string, unknown>) => ({ data: item, _redactedFields: [] as string[] }));
+      consentFiltered = consentResult.edges.map((item: Record<string, unknown>) => ({
+        data: item,
+        _redactedFields: [] as string[],
+      }));
     }
 
     const entries = consentFiltered.map((r: { data: Record<string, unknown> }) => {
@@ -273,7 +297,10 @@ async function handlePatientSearch(
       body: bundle,
     };
   } catch (err) {
-    logger.error({ err: err instanceof Error ? err.message : 'unknown' }, 'FHIR Patient search error');
+    logger.error(
+      { err: err instanceof Error ? err.message : 'unknown' },
+      'FHIR Patient search error',
+    );
     return operationOutcome(500, 'exception', 'Internal server error');
   }
 }
@@ -288,7 +315,11 @@ async function handleEncounterSearch(
   try {
     const patientParam = req.query['patient'];
     if (!patientParam) {
-      return operationOutcome(400, 'invalid', 'The "patient" search parameter is required for Encounter search');
+      return operationOutcome(
+        400,
+        'invalid',
+        'The "patient" search parameter is required for Encounter search',
+      );
     }
 
     // Extract patient ID from "Patient/{id}" format
@@ -322,12 +353,17 @@ async function handleEncounterSearch(
     // All pages: history comes oldest first, so one page of past admissions
     // could otherwise push out the current one.
     const admissions = await getAllLinks(
-      deps.linkManager, patientId, 'AdmittedTo', 'outbound', { includeDeleted: true }, ctx,
+      deps.linkManager,
+      patientId,
+      'AdmittedTo',
+      'outbound',
+      { includeDeleted: true },
+      ctx,
     );
 
     // Convert links to OntologyObject-shaped records for the mapper.
     // AdmittedTo link properties: admissionDate, expectedDischarge, reason.
-    const encounterObjects = admissions.map(link => ({
+    const encounterObjects = admissions.map((link) => ({
       _tenantId: link._tenantId,
       _type: 'Encounter',
       _id: link._id,
@@ -347,7 +383,7 @@ async function handleEncounterSearch(
     // Consent filtering on the patient (the consent subject).
     // NOTE: Consent is applied after storage pagination — see Patient search.
     let filteredItems: { data: Record<string, unknown> }[];
-    if (deps.consentService) {
+    if (deps.consentService && !deps.consentExemptTypes?.has('Patient')) {
       const consentResult = await deps.consentService.filterList(
         encounterObjects,
         () => patientId,
@@ -357,7 +393,7 @@ async function handleEncounterSearch(
       );
       filteredItems = consentResult.edges.map((item: Record<string, unknown>) => ({ data: item }));
     } else {
-      filteredItems = encounterObjects.map(obj => ({ data: obj }));
+      filteredItems = encounterObjects.map((obj) => ({ data: obj }));
     }
 
     const entries = filteredItems.map((r: { data: Record<string, unknown> }) => {
@@ -381,7 +417,10 @@ async function handleEncounterSearch(
       body: bundle,
     };
   } catch (err) {
-    logger.error({ err: err instanceof Error ? err.message : 'unknown' }, 'FHIR Encounter search error');
+    logger.error(
+      { err: err instanceof Error ? err.message : 'unknown' },
+      'FHIR Encounter search error',
+    );
     return operationOutcome(500, 'exception', 'Internal server error');
   }
 }
@@ -396,9 +435,7 @@ async function handleEncounterSearch(
  *   - name: string match on name field
  *   - birthdate: exact match on dateOfBirth field
  */
-export function buildPatientFilter(
-  query: Record<string, string>,
-): FilterExpression | null {
+export function buildPatientFilter(query: Record<string, string>): FilterExpression | null {
   const conditions: FieldPredicate[] = [];
 
   if (query['identifier']) {
@@ -492,10 +529,7 @@ function handleCapabilityStatement(baseUrl: string): FhirResponse {
             {
               type: 'Patient',
               profile: 'https://fhir.nhs.uk/StructureDefinition/NHSDigital-Patient',
-              interaction: [
-                { code: 'read' },
-                { code: 'search-type' },
-              ],
+              interaction: [{ code: 'read' }, { code: 'search-type' }],
               searchParam: [
                 { name: 'identifier', type: 'token' },
                 { name: 'name', type: 'string' },
@@ -505,12 +539,8 @@ function handleCapabilityStatement(baseUrl: string): FhirResponse {
             {
               type: 'Encounter',
               profile: 'https://fhir.nhs.uk/StructureDefinition/NHSDigital-Encounter',
-              interaction: [
-                { code: 'search-type' },
-              ],
-              searchParam: [
-                { name: 'patient', type: 'reference' },
-              ],
+              interaction: [{ code: 'search-type' }],
+              searchParam: [{ name: 'patient', type: 'reference' }],
             },
           ],
         },
@@ -519,11 +549,7 @@ function handleCapabilityStatement(baseUrl: string): FhirResponse {
   };
 }
 
-function operationOutcome(
-  status: number,
-  code: string,
-  diagnostics: string,
-): FhirResponse {
+function operationOutcome(status: number, code: string, diagnostics: string): FhirResponse {
   return {
     status,
     headers: fhirHeaders(),

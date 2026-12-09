@@ -19,13 +19,14 @@
 import { describe, it, expect, vi } from 'vitest';
 import { createFhirRouter, buildPatientFilter } from '../fhir/router.js';
 import { mapPatientToFhir, mapEncounterToFhir } from '../fhir/mappers.js';
-import {
-  NHS_NUMBER_SYSTEM,
-  NHS_PATIENT_PROFILE,
-  NHS_ENCOUNTER_PROFILE,
-} from '../fhir/types.js';
+import { NHS_NUMBER_SYSTEM, NHS_PATIENT_PROFILE, NHS_ENCOUNTER_PROFILE } from '../fhir/types.js';
 import type { FhirRequest } from '../fhir/router.js';
-import type { FhirPatient, FhirBundle, FhirEncounter, FhirOperationOutcome } from '../fhir/types.js';
+import type {
+  FhirPatient,
+  FhirBundle,
+  FhirEncounter,
+  FhirOperationOutcome,
+} from '../fhir/types.js';
 import type { ApiDependencies, AuthenticatedUserInfo } from '../graphql/types.js';
 import type { OntologyObject, RequestContext } from '@openfoundry/spi';
 import { getAllLinks } from '../utils.js';
@@ -96,16 +97,20 @@ function createMockDeps(): ApiDependencies {
       check: vi.fn().mockResolvedValue(true),
       listObjects: vi.fn().mockResolvedValue([]),
       getVisibleFields: vi.fn().mockReturnValue(undefined),
-      redactFields: vi.fn().mockImplementation(
-        (_userId: string, _roles: string[], _type: string, obj: Record<string, unknown>) => ({
-          data: obj,
-          _redactedFields: [],
-        }),
-      ),
-      redactFieldsBatch: vi.fn().mockImplementation(
-        (_userId: string, _roles: string[], _type: string, objects: Record<string, unknown>[]) =>
-          objects.map(obj => ({ data: obj, _redactedFields: [] })),
-      ),
+      redactFields: vi
+        .fn()
+        .mockImplementation(
+          (_userId: string, _roles: string[], _type: string, obj: Record<string, unknown>) => ({
+            data: obj,
+            _redactedFields: [],
+          }),
+        ),
+      redactFieldsBatch: vi
+        .fn()
+        .mockImplementation(
+          (_userId: string, _roles: string[], _type: string, objects: Record<string, unknown>[]) =>
+            objects.map((obj) => ({ data: obj, _redactedFields: [] })),
+        ),
       clearFieldCache: vi.fn(),
     } as unknown as ApiDependencies['authorizationService'],
     authenticator: {} as unknown as ApiDependencies['authenticator'],
@@ -172,15 +177,21 @@ describe('FHIR R4 read-only facade', () => {
       const deps = createMockDeps();
       const patient = createPatientObject('p-1');
 
-      (deps.authorizationService.listObjects as ReturnType<typeof vi.fn>)
-        .mockResolvedValue(['patient:p-1']);
-      (deps.objectManager.query as ReturnType<typeof vi.fn>)
-        .mockResolvedValue({ items: [patient], totalCount: 1, hasNextPage: false });
+      (deps.authorizationService.listObjects as ReturnType<typeof vi.fn>).mockResolvedValue([
+        'patient:p-1',
+      ]);
+      (deps.objectManager.query as ReturnType<typeof vi.fn>).mockResolvedValue({
+        items: [patient],
+        totalCount: 1,
+        hasNextPage: false,
+      });
 
       const router = createFhirRouter({ deps });
-      const res = await router(fhirGet('Patient', {
-        identifier: `${NHS_NUMBER_SYSTEM}|1234567890`,
-      }));
+      const res = await router(
+        fhirGet('Patient', {
+          identifier: `${NHS_NUMBER_SYSTEM}|1234567890`,
+        }),
+      );
 
       expect(res.status).toBe(200);
       const bundle = res.body as FhirBundle;
@@ -197,15 +208,21 @@ describe('FHIR R4 read-only facade', () => {
       const deps = createMockDeps();
       const patient = createPatientObject('p-1', { nhsNumber: '1234567890' });
 
-      (deps.authorizationService.listObjects as ReturnType<typeof vi.fn>)
-        .mockResolvedValue(['patient:p-1']);
-      (deps.objectManager.query as ReturnType<typeof vi.fn>)
-        .mockResolvedValue({ items: [patient], totalCount: 1, hasNextPage: false });
+      (deps.authorizationService.listObjects as ReturnType<typeof vi.fn>).mockResolvedValue([
+        'patient:p-1',
+      ]);
+      (deps.objectManager.query as ReturnType<typeof vi.fn>).mockResolvedValue({
+        items: [patient],
+        totalCount: 1,
+        hasNextPage: false,
+      });
 
       const router = createFhirRouter({ deps });
-      const res = await router(fhirGet('Patient', {
-        identifier: 'nhs-number|1234567890',
-      }));
+      const res = await router(
+        fhirGet('Patient', {
+          identifier: 'nhs-number|1234567890',
+        }),
+      );
 
       const bundle = res.body as FhirBundle;
       const fhirPatient = bundle.entry![0]!.resource as FhirPatient;
@@ -224,15 +241,21 @@ describe('FHIR R4 read-only facade', () => {
         dateOfBirth: '1990-05-15',
       });
 
-      (deps.authorizationService.listObjects as ReturnType<typeof vi.fn>)
-        .mockResolvedValue(['patient:p-1']);
-      (deps.objectManager.query as ReturnType<typeof vi.fn>)
-        .mockResolvedValue({ items: [patient], totalCount: 1, hasNextPage: false });
+      (deps.authorizationService.listObjects as ReturnType<typeof vi.fn>).mockResolvedValue([
+        'patient:p-1',
+      ]);
+      (deps.objectManager.query as ReturnType<typeof vi.fn>).mockResolvedValue({
+        items: [patient],
+        totalCount: 1,
+        hasNextPage: false,
+      });
 
       const router = createFhirRouter({ deps });
-      const res = await router(fhirGet('Patient', {
-        identifier: 'nhs-number|1234567890',
-      }));
+      const res = await router(
+        fhirGet('Patient', {
+          identifier: 'nhs-number|1234567890',
+        }),
+      );
 
       const bundle = res.body as FhirBundle;
       const fhirPatient = bundle.entry![0]!.resource as FhirPatient;
@@ -247,15 +270,21 @@ describe('FHIR R4 read-only facade', () => {
       const deps = createMockDeps();
       const patient = createPatientObject('p-1');
 
-      (deps.authorizationService.listObjects as ReturnType<typeof vi.fn>)
-        .mockResolvedValue(['patient:p-1']);
-      (deps.objectManager.query as ReturnType<typeof vi.fn>)
-        .mockResolvedValue({ items: [patient], totalCount: 1, hasNextPage: false });
+      (deps.authorizationService.listObjects as ReturnType<typeof vi.fn>).mockResolvedValue([
+        'patient:p-1',
+      ]);
+      (deps.objectManager.query as ReturnType<typeof vi.fn>).mockResolvedValue({
+        items: [patient],
+        totalCount: 1,
+        hasNextPage: false,
+      });
 
       const router = createFhirRouter({ deps });
-      const res = await router(fhirGet('Patient', {
-        identifier: 'nhs-number|1234567890',
-      }));
+      const res = await router(
+        fhirGet('Patient', {
+          identifier: 'nhs-number|1234567890',
+        }),
+      );
 
       expect(res.status).toBe(200);
       const bundle = res.body as FhirBundle;
@@ -264,15 +293,19 @@ describe('FHIR R4 read-only facade', () => {
 
     it('returns empty bundle when no patients match', async () => {
       const deps = createMockDeps();
-      (deps.authorizationService.listObjects as ReturnType<typeof vi.fn>)
-        .mockResolvedValue([]);
-      (deps.objectManager.query as ReturnType<typeof vi.fn>)
-        .mockResolvedValue({ items: [], totalCount: 0, hasNextPage: false });
+      (deps.authorizationService.listObjects as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+      (deps.objectManager.query as ReturnType<typeof vi.fn>).mockResolvedValue({
+        items: [],
+        totalCount: 0,
+        hasNextPage: false,
+      });
 
       const router = createFhirRouter({ deps });
-      const res = await router(fhirGet('Patient', {
-        identifier: 'nhs-number|9999999999',
-      }));
+      const res = await router(
+        fhirGet('Patient', {
+          identifier: 'nhs-number|9999999999',
+        }),
+      );
 
       expect(res.status).toBe(200);
       const bundle = res.body as FhirBundle;
@@ -286,10 +319,14 @@ describe('FHIR R4 read-only facade', () => {
       const deps = createMockDeps();
       const patient = createPatientObject('p-1', { name: 'Smith' });
 
-      (deps.authorizationService.listObjects as ReturnType<typeof vi.fn>)
-        .mockResolvedValue(['patient:p-1']);
-      (deps.objectManager.query as ReturnType<typeof vi.fn>)
-        .mockResolvedValue({ items: [patient], totalCount: 1, hasNextPage: false });
+      (deps.authorizationService.listObjects as ReturnType<typeof vi.fn>).mockResolvedValue([
+        'patient:p-1',
+      ]);
+      (deps.objectManager.query as ReturnType<typeof vi.fn>).mockResolvedValue({
+        items: [patient],
+        totalCount: 1,
+        hasNextPage: false,
+      });
 
       const router = createFhirRouter({ deps });
       const res = await router(fhirGet('Patient', { name: 'Smith' }));
@@ -311,10 +348,14 @@ describe('FHIR R4 read-only facade', () => {
       const deps = createMockDeps();
       const patient = createPatientObject('p-1', { dateOfBirth: '1990-05-15' });
 
-      (deps.authorizationService.listObjects as ReturnType<typeof vi.fn>)
-        .mockResolvedValue(['patient:p-1']);
-      (deps.objectManager.query as ReturnType<typeof vi.fn>)
-        .mockResolvedValue({ items: [patient], totalCount: 1, hasNextPage: false });
+      (deps.authorizationService.listObjects as ReturnType<typeof vi.fn>).mockResolvedValue([
+        'patient:p-1',
+      ]);
+      (deps.objectManager.query as ReturnType<typeof vi.fn>).mockResolvedValue({
+        items: [patient],
+        totalCount: 1,
+        hasNextPage: false,
+      });
 
       const router = createFhirRouter({ deps });
       const res = await router(fhirGet('Patient', { birthdate: '1990-05-15' }));
@@ -389,7 +430,11 @@ describe('FHIR R4 read-only facade', () => {
     });
 
     it('falls back to the single name string when no structured components', () => {
-      const patient = createPatientObject('p-1', { name: 'Smith', family: undefined, given: undefined });
+      const patient = createPatientObject('p-1', {
+        name: 'Smith',
+        family: undefined,
+        given: undefined,
+      });
       const fhir = mapPatientToFhir(patient);
 
       expect(fhir.name![0]!.family).toBe('Smith');
@@ -409,20 +454,39 @@ describe('FHIR R4 read-only facade', () => {
       const deps = createMockDeps();
       // Mock AdmittedTo links (Patient → Ward)
       const link1 = {
-        _tenantId: 'tenant-1', _type: 'AdmittedTo', _id: 'link-1',
-        _fromType: 'Patient', _fromId: 'p-1', _toType: 'Ward', _toId: 'ward-1',
-        _version: 1, _createdAt: '2025-06-01T09:00:00Z', _updatedAt: '2025-06-01T09:00:00Z',
-        admissionDate: '2025-06-01T09:00:00Z', reason: 'Emergency',
+        _tenantId: 'tenant-1',
+        _type: 'AdmittedTo',
+        _id: 'link-1',
+        _fromType: 'Patient',
+        _fromId: 'p-1',
+        _toType: 'Ward',
+        _toId: 'ward-1',
+        _version: 1,
+        _createdAt: '2025-06-01T09:00:00Z',
+        _updatedAt: '2025-06-01T09:00:00Z',
+        admissionDate: '2025-06-01T09:00:00Z',
+        reason: 'Emergency',
       };
       const link2 = {
-        _tenantId: 'tenant-1', _type: 'AdmittedTo', _id: 'link-2',
-        _fromType: 'Patient', _fromId: 'p-1', _toType: 'Ward', _toId: 'ward-2',
-        _version: 1, _createdAt: '2025-05-15T10:00:00Z', _updatedAt: '2025-05-15T10:00:00Z',
-        admissionDate: '2025-05-15T10:00:00Z', _deletedAt: '2025-05-20T12:00:00Z',
+        _tenantId: 'tenant-1',
+        _type: 'AdmittedTo',
+        _id: 'link-2',
+        _fromType: 'Patient',
+        _fromId: 'p-1',
+        _toType: 'Ward',
+        _toId: 'ward-2',
+        _version: 1,
+        _createdAt: '2025-05-15T10:00:00Z',
+        _updatedAt: '2025-05-15T10:00:00Z',
+        admissionDate: '2025-05-15T10:00:00Z',
+        _deletedAt: '2025-05-20T12:00:00Z',
       };
 
-      (deps.linkManager.getLinks as ReturnType<typeof vi.fn>)
-        .mockResolvedValue({ items: [link1, link2], totalCount: 2, hasNextPage: false });
+      (deps.linkManager.getLinks as ReturnType<typeof vi.fn>).mockResolvedValue({
+        items: [link1, link2],
+        totalCount: 2,
+        hasNextPage: false,
+      });
 
       const router = createFhirRouter({ deps });
       const res = await router(fhirGet('Encounter', { patient: 'Patient/p-1' }));
@@ -445,9 +509,16 @@ describe('FHIR R4 read-only facade', () => {
     it('reads every page of admissions, so old ones cannot crowd out the current one', async () => {
       const deps = createMockDeps();
       const mk = (i: number, deleted: boolean) => ({
-        _tenantId: 'tenant-1', _type: 'AdmittedTo', _id: `link-${i}`,
-        _fromType: 'Patient', _fromId: 'p-1', _toType: 'Ward', _toId: 'ward-1',
-        _version: 1, _createdAt: '2025-06-01T09:00:00Z', _updatedAt: '2025-06-01T09:00:00Z',
+        _tenantId: 'tenant-1',
+        _type: 'AdmittedTo',
+        _id: `link-${i}`,
+        _fromType: 'Patient',
+        _fromId: 'p-1',
+        _toType: 'Ward',
+        _toId: 'ward-1',
+        _version: 1,
+        _createdAt: '2025-06-01T09:00:00Z',
+        _updatedAt: '2025-06-01T09:00:00Z',
         admissionDate: '2025-06-01T09:00:00Z',
         ...(deleted ? { _deletedAt: '2025-06-02T09:00:00Z' } : {}),
       });
@@ -457,7 +528,12 @@ describe('FHIR R4 read-only facade', () => {
         async (_id: string, _t: string, _d: string, opts: { limit: number; after?: string }) => {
           const from = opts.after === undefined ? 0 : Number(opts.after);
           const items = all.slice(from, from + opts.limit);
-          return { items, totalCount: all.length, hasNextPage: from + opts.limit < all.length, cursor: String(from + items.length) };
+          return {
+            items,
+            totalCount: all.length,
+            hasNextPage: from + opts.limit < all.length,
+            cursor: String(from + items.length),
+          };
         },
       );
 
@@ -474,31 +550,53 @@ describe('FHIR R4 read-only facade', () => {
     it('pages by cursor, so a link deleted between reads cannot hide the current admission', async () => {
       const deps = createMockDeps();
       const mk = (i: number, current = false) => ({
-        _tenantId: 'tenant-1', _type: 'AdmittedTo', _id: `link-${i}`,
-        _fromType: 'Patient', _fromId: 'p-1', _toType: 'Ward', _toId: 'ward-1',
-        _version: 1, _createdAt: '2025-06-01T09:00:00Z', _updatedAt: '2025-06-01T09:00:00Z',
+        _tenantId: 'tenant-1',
+        _type: 'AdmittedTo',
+        _id: `link-${i}`,
+        _fromType: 'Patient',
+        _fromId: 'p-1',
+        _toType: 'Ward',
+        _toId: 'ward-1',
+        _version: 1,
+        _createdAt: '2025-06-01T09:00:00Z',
+        _updatedAt: '2025-06-01T09:00:00Z',
         admissionDate: '2025-06-01T09:00:00Z',
         ...(current ? {} : { _deletedAt: '2025-06-02T09:00:00Z' }),
       });
       const all = [...Array.from({ length: 100 }, (_, i) => mk(i)), mk(100, true)];
       const calls: Array<{ after?: string; offset?: number }> = [];
       (deps.linkManager.getLinks as ReturnType<typeof vi.fn>).mockImplementation(
-        async (_id: string, _t: string, _d: string, opts: { limit: number; after?: string; offset?: number }) => {
+        async (
+          _id: string,
+          _t: string,
+          _d: string,
+          opts: { limit: number; after?: string; offset?: number },
+        ) => {
           calls.push({ after: opts.after, offset: opts.offset });
           // The first history record is purged after the first read: an offset
           // of 100 would now start past the current admission.
           if (calls.length === 2) all.shift();
           // Offsets and cursors both work, as on the real providers.
-          const from = opts.after === undefined ? (opts.offset ?? 0) : all.findIndex((l) => l._id === opts.after) + 1;
+          const from =
+            opts.after === undefined
+              ? (opts.offset ?? 0)
+              : all.findIndex((l) => l._id === opts.after) + 1;
           const items = all.slice(from, from + opts.limit);
-          return { items, totalCount: all.length, hasNextPage: from + opts.limit < all.length, cursor: items.at(-1)?._id };
+          return {
+            items,
+            totalCount: all.length,
+            hasNextPage: from + opts.limit < all.length,
+            cursor: items.at(-1)?._id,
+          };
         },
       );
 
       const router = createFhirRouter({ deps });
       const res = await router(fhirGet('Encounter', { patient: 'Patient/p-1' }));
       const entries = (res.body as FhirBundle).entry!;
-      expect(entries.filter((e) => (e.resource as FhirEncounter).status === 'in-progress')).toHaveLength(1);
+      expect(
+        entries.filter((e) => (e.resource as FhirEncounter).status === 'in-progress'),
+      ).toHaveLength(1);
       expect(calls[1]).toEqual({ after: 'link-99', offset: undefined });
     });
 
@@ -506,31 +604,63 @@ describe('FHIR R4 read-only facade', () => {
       let n = 0;
       const getLinks = vi.fn().mockImplementation(async () => {
         const link = {
-          _tenantId: 'tenant-1', _type: 'AdmittedTo', _id: `link-${++n}`,
-          _fromType: 'Patient', _fromId: 'p-1', _toType: 'Ward', _toId: 'ward-1',
-          _version: 1, _createdAt: '2025-06-01T09:00:00Z', _updatedAt: '2025-06-01T09:00:00Z',
+          _tenantId: 'tenant-1',
+          _type: 'AdmittedTo',
+          _id: `link-${++n}`,
+          _fromType: 'Patient',
+          _fromId: 'p-1',
+          _toType: 'Ward',
+          _toId: 'ward-1',
+          _version: 1,
+          _createdAt: '2025-06-01T09:00:00Z',
+          _updatedAt: '2025-06-01T09:00:00Z',
         };
         return { items: [link], totalCount: 1, hasNextPage: true, cursor: link._id };
       });
       await expect(
-        getAllLinks({ getLinks }, 'p-1', 'AdmittedTo', 'outbound', { includeDeleted: true, maxPages: 5 }, {
-          tenantId: 'tenant-1', actorId: 'a',
-        } as RequestContext),
+        getAllLinks(
+          { getLinks },
+          'p-1',
+          'AdmittedTo',
+          'outbound',
+          { includeDeleted: true, maxPages: 5 },
+          {
+            tenantId: 'tenant-1',
+            actorId: 'a',
+          } as RequestContext,
+        ),
       ).rejects.toThrow(/after 5 pages/);
       expect(getLinks).toHaveBeenCalledTimes(5);
     });
 
     it('fails rather than looping when the provider ignores the cursor', async () => {
       const link = {
-        _tenantId: 'tenant-1', _type: 'AdmittedTo', _id: 'link-1',
-        _fromType: 'Patient', _fromId: 'p-1', _toType: 'Ward', _toId: 'ward-1',
-        _version: 1, _createdAt: '2025-06-01T09:00:00Z', _updatedAt: '2025-06-01T09:00:00Z',
+        _tenantId: 'tenant-1',
+        _type: 'AdmittedTo',
+        _id: 'link-1',
+        _fromType: 'Patient',
+        _fromId: 'p-1',
+        _toType: 'Ward',
+        _toId: 'ward-1',
+        _version: 1,
+        _createdAt: '2025-06-01T09:00:00Z',
+        _updatedAt: '2025-06-01T09:00:00Z',
       };
-      const getLinks = vi.fn().mockResolvedValue({ items: [link], totalCount: 1, hasNextPage: true, cursor: 'c' });
+      const getLinks = vi
+        .fn()
+        .mockResolvedValue({ items: [link], totalCount: 1, hasNextPage: true, cursor: 'c' });
       await expect(
-        getAllLinks({ getLinks }, 'p-1', 'AdmittedTo', 'outbound', { includeDeleted: true, maxPages: 5 }, {
-          tenantId: 'tenant-1', actorId: 'a',
-        } as RequestContext),
+        getAllLinks(
+          { getLinks },
+          'p-1',
+          'AdmittedTo',
+          'outbound',
+          { includeDeleted: true, maxPages: 5 },
+          {
+            tenantId: 'tenant-1',
+            actorId: 'a',
+          } as RequestContext,
+        ),
       ).rejects.toThrow(/do not page by cursor/);
       expect(getLinks).toHaveBeenCalledTimes(2);
     });
@@ -646,12 +776,8 @@ describe('FHIR mappers', () => {
     expect(fhir.resourceType).toBe('Patient');
     expect(fhir.id).toBe('p-1');
     expect(fhir.meta!.profile).toEqual([NHS_PATIENT_PROFILE]);
-    expect(fhir.identifier).toEqual([
-      { system: NHS_NUMBER_SYSTEM, value: '1234567890' },
-    ]);
-    expect(fhir.name).toEqual([
-      { family: 'Smith', use: 'official' },
-    ]);
+    expect(fhir.identifier).toEqual([{ system: NHS_NUMBER_SYSTEM, value: '1234567890' }]);
+    expect(fhir.name).toEqual([{ family: 'Smith', use: 'official' }]);
     expect(fhir.birthDate).toBe('1990-05-15');
   });
 
@@ -731,5 +857,41 @@ describe('buildPatientFilter', () => {
   it('returns null when no parameters provided', () => {
     const filter = buildPatientFilter({});
     expect(filter).toBeNull();
+  });
+});
+
+describe('pack consent exemption (FHIR Patient read)', () => {
+  function restrictingConsent() {
+    return {
+      checkSingleObject: vi.fn().mockResolvedValue({ data: {}, _consentRestricted: true }),
+      filterList: vi.fn(),
+    } as unknown as ApiDependencies['consentService'];
+  }
+
+  it('an exempt Patient type skips the consent check and is returned', async () => {
+    const deps = createMockDeps();
+    (deps.objectManager.get as ReturnType<typeof vi.fn>).mockResolvedValue(
+      createPatientObject('p-1'),
+    );
+    const consent = restrictingConsent();
+    deps.consentService = consent;
+    deps.consentExemptTypes = new Set(['Patient']);
+
+    const res = await createFhirRouter({ deps })(fhirGet('Patient/p-1'));
+
+    expect(res.status).toBe(200);
+    expect(consent!.checkSingleObject).not.toHaveBeenCalled();
+  });
+
+  it('a non-exempt Patient type is still denied without consent', async () => {
+    const deps = createMockDeps();
+    (deps.objectManager.get as ReturnType<typeof vi.fn>).mockResolvedValue(
+      createPatientObject('p-1'),
+    );
+    deps.consentService = restrictingConsent();
+
+    const res = await createFhirRouter({ deps })(fhirGet('Patient/p-1'));
+
+    expect(res.status).toBe(403);
   });
 });

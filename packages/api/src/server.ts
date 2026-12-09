@@ -34,7 +34,13 @@ import { GraphQLError } from 'graphql';
 import { expressMiddleware } from '@as-integrations/express5';
 import { ApolloServerPluginDrainHttpServer } from '@apollo/server/plugin/drainHttpServer';
 import { MemoryStorageProvider } from '@openfoundry/storage-memory';
-import { PostgresStorageProvider, PostgresAuditStore, PostgresConsentStore, PostgresSchemaRegistry, PostgresObjectSetStore } from '@openfoundry/storage-postgres';
+import {
+  PostgresStorageProvider,
+  PostgresAuditStore,
+  PostgresConsentStore,
+  PostgresSchemaRegistry,
+  PostgresObjectSetStore,
+} from '@openfoundry/storage-postgres';
 import {
   ObjectManager,
   LinkManager,
@@ -43,8 +49,22 @@ import {
   ObjectSetManager,
 } from '@openfoundry/engine';
 import { ActionExecutor, CelClient, SideEffectExecutor } from '@openfoundry/actions';
-import type { SecurityLayer, CelEvaluator, ActionEventPublisher, EventBus as SideEffectEventBus, HttpClient as SideEffectHttpClient, LinkTupleMap } from '@openfoundry/actions';
-import { AuthorizationService, OidcAuthenticator, AuditWriter, MemoryAuditStore, ConsentService, MemoryConsentStore } from '@openfoundry/security';
+import type {
+  SecurityLayer,
+  CelEvaluator,
+  ActionEventPublisher,
+  EventBus as SideEffectEventBus,
+  HttpClient as SideEffectHttpClient,
+  LinkTupleMap,
+} from '@openfoundry/actions';
+import {
+  AuthorizationService,
+  OidcAuthenticator,
+  AuditWriter,
+  MemoryAuditStore,
+  ConsentService,
+  MemoryConsentStore,
+} from '@openfoundry/security';
 import type { OpenFgaClientInterface } from '@openfoundry/security';
 import type { StorageProvider, RequestContext } from '@openfoundry/spi';
 import { createGraphQLServer, buildResolverContext } from './graphql/index.js';
@@ -69,13 +89,27 @@ import {
 } from './config.js';
 import type { ActionAuthzMapping } from './config.js';
 import { loadDomainPacks } from './schema-loader.js';
-import { generateOpenFGASchema, mergeOpenFGAOverrides, actionPermissionRelation, InMemorySchemaRegistry } from '@openfoundry/odl';
+import {
+  generateOpenFGASchema,
+  mergeOpenFGAOverrides,
+  actionPermissionRelation,
+  InMemorySchemaRegistry,
+} from '@openfoundry/odl';
 import type { SchemaRegistry } from '@openfoundry/odl';
 import { recordSchemaVersion } from './schema-registry-boot.js';
-import { SlidingWindowRateLimiter, RedisRateLimiter, monitorRedisRateLimiterConnection } from './governance/index.js';
+import {
+  SlidingWindowRateLimiter,
+  RedisRateLimiter,
+  monitorRedisRateLimiterConnection,
+} from './governance/index.js';
 import type { RateLimiter, RateLimitIdentity } from './governance/index.js';
 import { toSnakeCase } from './utils.js';
-import { metricsMiddleware, metricsEndpoint, startStorageHealthGauge, packLoaded } from './metrics.js';
+import {
+  metricsMiddleware,
+  metricsEndpoint,
+  startStorageHealthGauge,
+  packLoaded,
+} from './metrics.js';
 import { logger } from './logger.js';
 
 const PORT = parseInt(process.env['PORT'] ?? '4000', 10);
@@ -96,7 +130,8 @@ function parseDomainPacksEnv(raw?: string): string[] | undefined {
         return parsed
           .map((item: unknown) => {
             if (typeof item === 'string') return item;
-            if (item && typeof item === 'object' && 'name' in item) return String((item as { name: unknown }).name);
+            if (item && typeof item === 'object' && 'name' in item)
+              return String((item as { name: unknown }).name);
             return '';
           })
           .filter(Boolean);
@@ -105,7 +140,10 @@ function parseDomainPacksEnv(raw?: string): string[] | undefined {
       // Fall through to comma-split
     }
   }
-  return trimmed.split(',').map(s => s.trim()).filter(Boolean);
+  return trimmed
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 async function main(): Promise<void> {
@@ -151,7 +189,9 @@ async function main(): Promise<void> {
   } else {
     rateLimiter = new SlidingWindowRateLimiter();
     if (!isDev) {
-      logger.warn('WARNING: Rate limiter is in-memory — limits are per-pod. Set REDIS_URL for distributed rate limiting.');
+      logger.warn(
+        'WARNING: Rate limiter is in-memory — limits are per-pod. Set REDIS_URL for distributed rate limiting.',
+      );
     }
   }
 
@@ -175,17 +215,30 @@ async function main(): Promise<void> {
   // ([{"name":"nhs-acute","version":"0.2.0"}]). Handle both formats.
   const packNames = parseDomainPacksEnv(process.env['DOMAIN_PACKS']);
   const {
-    parsed: schema, spiSchema, packs, packInfos, manifestRegistry,
-    fieldPermissions, permissionOverrides, connectorManifests, seedManifests,
+    parsed: schema,
+    spiSchema,
+    packs,
+    packInfos,
+    manifestRegistry,
+    fieldPermissions,
+    permissionOverrides,
+    connectorManifests,
+    seedManifests,
+    consentExemptTypes,
   } = await loadDomainPacks(undefined, packNames);
   logger.info(
+    `Consent: ${consentExemptTypes.size} object type(s) exempt from the consent check (pack consent.exemptObjectTypes)`,
+  );
+  logger.info(
     `Schema: loaded ${packs.length} domain pack(s) — ` +
-    `${schema.objectTypes.length} object types, ` +
-    `${schema.linkTypes.length} link types, ` +
-    `${schema.enums.length} enums`,
+      `${schema.objectTypes.length} object types, ` +
+      `${schema.linkTypes.length} link types, ` +
+      `${schema.enums.length} enums`,
   );
   if (permissionOverrides.length > 0) {
-    logger.info(`Schema: ${permissionOverrides.length} OpenFGA permission override(s) from domain packs`);
+    logger.info(
+      `Schema: ${permissionOverrides.length} OpenFGA permission override(s) from domain packs`,
+    );
   }
   if (connectorManifests.length > 0) {
     logger.info(`Schema: ${connectorManifests.length} connector manifest(s) from domain packs`);
@@ -193,7 +246,9 @@ async function main(): Promise<void> {
   if (seedManifests.length > 0) {
     const totalSeedObjects = seedManifests.reduce((n, s) => n + s.objects.length, 0);
     const totalSeedLinks = seedManifests.reduce((n, s) => n + s.links.length, 0);
-    logger.info(`Schema: ${seedManifests.length} seed manifest(s) — ${totalSeedObjects} object(s) + ${totalSeedLinks} link(s)`);
+    logger.info(
+      `Schema: ${seedManifests.length} seed manifest(s) — ${totalSeedObjects} object(s) + ${totalSeedLinks} link(s)`,
+    );
   }
   if (schema.objectTypes.length === 0) {
     logger.warn('WARNING: No object types loaded — check DOMAIN_PACKS configuration.');
@@ -224,13 +279,16 @@ async function main(): Promise<void> {
   // migration plan: a breaking pack change is *recorded* (with a warning) rather
   // than blocking startup — enforcement of breaking changes is a governance-time
   // concern (a future schema-management API), not a boot gate.
-  const schemaRegistry: SchemaRegistry = storage instanceof PostgresStorageProvider
-    ? new PostgresSchemaRegistry(storage.pool)
-    : new InMemorySchemaRegistry();
+  const schemaRegistry: SchemaRegistry =
+    storage instanceof PostgresStorageProvider
+      ? new PostgresSchemaRegistry(storage.pool)
+      : new InMemorySchemaRegistry();
   try {
     const result = await recordSchemaVersion(schemaRegistry, schema);
     if (result.breaking) {
-      logger.warn('Schema registry: BREAKING schema change detected at boot — recorded under an auto-approved migration plan. Review schema history before promoting.');
+      logger.warn(
+        'Schema registry: BREAKING schema change detected at boot — recorded under an auto-approved migration plan. Review schema history before promoting.',
+      );
     }
     if (result.recorded) {
       const backend = storage instanceof PostgresStorageProvider ? 'PostgreSQL' : 'in-memory';
@@ -238,7 +296,10 @@ async function main(): Promise<void> {
     }
   } catch (err) {
     // Non-fatal: schema-history recording must not block startup.
-    logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'Schema registry: failed to record schema version');
+    logger.warn(
+      { err: err instanceof Error ? err.message : 'unknown' },
+      'Schema registry: failed to record schema version',
+    );
   }
 
   // ── Register loaded packs in _domain_packs table (Postgres only) ──
@@ -255,7 +316,10 @@ async function main(): Promise<void> {
       logger.info(`Domain packs: registered ${packInfos.length} pack(s) in _domain_packs`);
     } catch (err) {
       // Non-fatal: table may not exist yet (init-services.sh creates it)
-      logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'Domain packs: failed to register in _domain_packs (table may not exist yet)');
+      logger.warn(
+        { err: err instanceof Error ? err.message : 'unknown' },
+        'Domain packs: failed to register in _domain_packs (table may not exist yet)',
+      );
     }
   }
 
@@ -266,7 +330,7 @@ async function main(): Promise<void> {
   const redpandaBrokers = process.env['REDPANDA_BROKERS'];
   if (redpandaBrokers) {
     const rpBus = new RedpandaEventBus({
-      brokers: redpandaBrokers.split(',').map(s => s.trim()),
+      brokers: redpandaBrokers.split(',').map((s) => s.trim()),
     });
     await rpBus.connect();
     eventBus = rpBus;
@@ -274,7 +338,9 @@ async function main(): Promise<void> {
   } else {
     eventBus = new InMemorySubscribableEventBus();
     if (!isDev) {
-      logger.warn('WARNING: EventBus is in-memory — events will not survive restarts. Set REDPANDA_BROKERS to enable persistent streaming.');
+      logger.warn(
+        'WARNING: EventBus is in-memory — events will not survive restarts. Set REDPANDA_BROKERS to enable persistent streaming.',
+      );
     }
   }
   const emitter = new EngineEventEmitter(eventBus);
@@ -313,7 +379,9 @@ async function main(): Promise<void> {
         const nameValue = obj.fields['name'] ?? obj.fields['title'];
         if (nameValue && typeof nameValue === 'string') {
           try {
-            const results = await storage.queryObjects(seedCtx, obj.type,
+            const results = await storage.queryObjects(
+              seedCtx,
+              obj.type,
               { field: 'name', operator: 'eq', value: nameValue },
               { limit: 1 },
             );
@@ -331,7 +399,9 @@ async function main(): Promise<void> {
           const created = await objectManager.create(obj.type, obj.fields, seedCtx);
           const createdId = created['_id'] as string;
           if (obj.ref) refMap.set(obj.ref, createdId);
-          logger.info(`Seed: created ${obj.type} '${createdId}' (ref: ${obj.ref ?? 'none'}) from pack '${seed.packName}'`);
+          logger.info(
+            `Seed: created ${obj.type} '${createdId}' (ref: ${obj.ref ?? 'none'}) from pack '${seed.packName}'`,
+          );
           seededObjects++;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -352,10 +422,16 @@ async function main(): Promise<void> {
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           // Duplicate link is expected on re-run — don't warn loudly
-          if (msg.includes('already exists') || msg.includes('duplicate') || msg.includes('cardinality')) {
+          if (
+            msg.includes('already exists') ||
+            msg.includes('duplicate') ||
+            msg.includes('cardinality')
+          ) {
             logger.info(`Seed: link ${lnk.type} ${fromId}→${toId} already exists, skipping`);
           } else {
-            logger.warn(`Seed: failed to create link ${lnk.type} from pack '${seed.packName}': ${msg}`);
+            logger.warn(
+              `Seed: failed to create link ${lnk.type} from pack '${seed.packName}': ${msg}`,
+            );
           }
         }
       }
@@ -367,13 +443,13 @@ async function main(): Promise<void> {
       // looks like "the seed silently did nothing".
       logger.info(
         `Seed: created ${seededObjects} object(s) + ${seededLinks} link(s), ` +
-        `skipped ${skippedObjects} existing (tenant '${seedCtx.tenantId}')`,
+          `skipped ${skippedObjects} existing (tenant '${seedCtx.tenantId}')`,
       );
       if (!seedTenant) {
         logger.warn(
           `Seed: SEED_TENANT is unset, so seeds were written under the isolated 'system' tenant — ` +
-          `API reads in another tenant will NOT see them. Set SEED_TENANT to the request tenant ` +
-          `(e.g. 'default') if this reference data should be readable through the API.`,
+            `API reads in another tenant will NOT see them. Set SEED_TENANT to the request tenant ` +
+            `(e.g. 'default') if this reference data should be readable through the API.`,
         );
       }
     }
@@ -399,10 +475,7 @@ async function main(): Promise<void> {
   // ── Authorization (OpenFGA) ──
   let fgaClient: OpenFgaClientInterface;
   if (!isDev && process.env['OPENFGA_URL'] && process.env['OPENFGA_STORE_ID']) {
-    fgaClient = await createFgaClient(
-      process.env['OPENFGA_URL'],
-      process.env['OPENFGA_STORE_ID'],
-    );
+    fgaClient = await createFgaClient(process.env['OPENFGA_URL'], process.env['OPENFGA_STORE_ID']);
     logger.info(`Authorization: OpenFGA @ ${process.env['OPENFGA_URL']}`);
   } else if (isDev) {
     // Dev stub: allow everything.
@@ -420,16 +493,15 @@ async function main(): Promise<void> {
     // the process if OPENFGA_URL/OPENFGA_STORE_ID are missing in production.
     // Defence in depth — fail closed rather than silently installing an
     // allow-all authorizer if that guard is ever weakened or bypassed.
-    throw new Error(
-      'FATAL: production authorization requires OPENFGA_URL and OPENFGA_STORE_ID',
-    );
+    throw new Error('FATAL: production authorization requires OPENFGA_URL and OPENFGA_STORE_ID');
   }
   // Merged OpenFGA model (schema + pack permission overrides). Pure/cheap, so
   // computed unconditionally — the relationship grant API derives its allowlist
   // from it even in dev (where the OpenFGA client is the allow-all stub).
-  const mergedFgaDsl = permissionOverrides.length > 0
-    ? mergeOpenFGAOverrides(generateOpenFGASchema(schema), permissionOverrides)
-    : generateOpenFGASchema(schema);
+  const mergedFgaDsl =
+    permissionOverrides.length > 0
+      ? mergeOpenFGAOverrides(generateOpenFGASchema(schema), permissionOverrides)
+      : generateOpenFGASchema(schema);
   const fgaModelJson = fgaDslToJson(mergedFgaDsl);
   // Allowlist of directly-grantable [user] relations (e.g. patient.clinician,
   // ward.assigned) for the /api/v1/relationships grant API (Epic A1).
@@ -447,7 +519,10 @@ async function main(): Promise<void> {
   // via env (e.g. RELATIONSHIP_GRANTER_ROLES=admin,nurse_in_charge) rather than
   // forcing clinical role names on every deployment.
   const parseRoles = (v: string | undefined): string[] | undefined => {
-    const roles = (v ?? '').split(',').map(r => r.trim()).filter(Boolean);
+    const roles = (v ?? '')
+      .split(',')
+      .map((r) => r.trim())
+      .filter(Boolean);
     return roles.length > 0 ? roles : undefined;
   };
   const granterRoles = parseRoles(process.env['RELATIONSHIP_GRANTER_ROLES']) ?? ['admin'];
@@ -478,7 +553,7 @@ async function main(): Promise<void> {
   // + the GraphQL cdm* queries) surfaces are NHS-shaped and only enabled when a
   // loaded pack opts in via `capabilities:` in pack.yaml. Computed before the
   // GraphQL schema is built so the SDL, resolvers, and REST mount stay in lockstep.
-  const packCapabilities = new Set(packs.flatMap(p => p.capabilities ?? []));
+  const packCapabilities = new Set(packs.flatMap((p) => p.capabilities ?? []));
   const cdmEnabled = packCapabilities.has('cdm');
   const fhirEnabled = packCapabilities.has('fhir');
   logger.info(`Capabilities: cdm=${cdmEnabled} fhir=${fhirEnabled} (declared by loaded packs)`);
@@ -494,26 +569,30 @@ async function main(): Promise<void> {
       // relation exists in the merged model are synced).
       linkTupleMap = buildLinkTupleMap(schema, modelJson);
       if (linkTupleMap.size > 0) {
-        logger.info(`Authorization: ${linkTupleMap.size} link type(s) sync ReBAC tuples (${[...linkTupleMap.keys()].join(', ')})`);
+        logger.info(
+          `Authorization: ${linkTupleMap.size} link type(s) sync ReBAC tuples (${[...linkTupleMap.keys()].join(', ')})`,
+        );
       }
       const storeId = process.env['OPENFGA_STORE_ID'];
       const fgaUrl = process.env['OPENFGA_URL'];
-      const resp = await fetch(
-        `${fgaUrl}/stores/${storeId}/authorization-models`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(modelJson),
-        },
-      );
+      const resp = await fetch(`${fgaUrl}/stores/${storeId}/authorization-models`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(modelJson),
+      });
       if (resp.ok) {
-        logger.info(`Authorization: OpenFGA model synced (${modelJson.type_definitions.length} types)`);
+        logger.info(
+          `Authorization: OpenFGA model synced (${modelJson.type_definitions.length} types)`,
+        );
       } else {
         const body = await resp.text();
         logger.warn(`Authorization: OpenFGA model sync failed (${resp.status}): ${body}`);
       }
     } catch (err) {
-      logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'Authorization: OpenFGA model sync failed');
+      logger.warn(
+        { err: err instanceof Error ? err.message : 'unknown' },
+        'Authorization: OpenFGA model sync failed',
+      );
     }
   }
 
@@ -530,10 +609,17 @@ async function main(): Promise<void> {
       const m = linkTupleMap.get(l.type);
       if (!m || !l.fromId || !l.toId) continue;
       try {
-        await authorizationService.writeRelationship(`${m.toType}:${l.toId}`, m.relation, `${m.fromType}:${l.fromId}`);
+        await authorizationService.writeRelationship(
+          `${m.toType}:${l.toId}`,
+          m.relation,
+          `${m.fromType}:${l.fromId}`,
+        );
         minted++;
       } catch (err) {
-        logger.warn({ err: err instanceof Error ? err.message : 'unknown', linkType: l.type }, 'Seed: failed to mint ReBAC tuple');
+        logger.warn(
+          { err: err instanceof Error ? err.message : 'unknown', linkType: l.type },
+          'Seed: failed to mint ReBAC tuple',
+        );
       }
     }
     if (minted > 0) logger.info(`Seed: minted ${minted} ReBAC tuple(s) for seeded links`);
@@ -541,14 +627,20 @@ async function main(): Promise<void> {
 
   // ── CEL Evaluator ──
   let cel: CelEvaluator;
-  const celAddress = (process.env['CEL_EVALUATOR_URL'] ?? 'localhost:50051')
-    .replace(/^grpc:\/\//, '');
+  const celAddress = (process.env['CEL_EVALUATOR_URL'] ?? 'localhost:50051').replace(
+    /^grpc:\/\//,
+    '',
+  );
   if (!isDev || process.env['CEL_EVALUATOR_URL']) {
     cel = new CelClient({ address: celAddress });
     logger.info(`CEL evaluator: gRPC @ ${celAddress}`);
   } else {
     // Dev stub: always evaluate to true
-    cel = { async evaluate() { return { value: true }; } };
+    cel = {
+      async evaluate() {
+        return { value: true };
+      },
+    };
     logger.warn('CEL evaluator: allow-all stub (development mode)');
   }
 
@@ -560,16 +652,25 @@ async function main(): Promise<void> {
   if (!isDev) {
     security = createSecurityLayer(authorizationService, actionMappings);
   } else {
-    security = { async checkPermission() { return { allowed: true }; } };
+    security = {
+      async checkPermission() {
+        return { allowed: true };
+      },
+    };
   }
 
   // ── Audit Trail ──
-  const auditStore = (storage instanceof PostgresStorageProvider)
-    ? new PostgresAuditStore(storage.pool)
-    : new MemoryAuditStore();
+  const auditStore =
+    storage instanceof PostgresStorageProvider
+      ? new PostgresAuditStore(storage.pool)
+      : new MemoryAuditStore();
   const securityAuditWriter = new AuditWriter(auditStore);
   // Adapt return type: security AuditWriter returns AuditRecord, action pipeline expects void
-  const auditWriter = { async write(record: Parameters<typeof securityAuditWriter.write>[0]) { await securityAuditWriter.write(record); } };
+  const auditWriter = {
+    async write(record: Parameters<typeof securityAuditWriter.write>[0]) {
+      await securityAuditWriter.write(record);
+    },
+  };
   if (storage instanceof PostgresStorageProvider) {
     logger.info('Audit: PostgreSQL (persistent)');
   } else {
@@ -580,9 +681,10 @@ async function main(): Promise<void> {
   // PostgresConsentStore accepts a constructor-level default tenantId but all
   // methods also accept per-call tenantId, threaded from RequestContext by each
   // API layer (GraphQL, REST, FHIR, Actions).
-  const consentStore = (storage instanceof PostgresStorageProvider)
-    ? new PostgresConsentStore(storage.pool)
-    : new MemoryConsentStore();
+  const consentStore =
+    storage instanceof PostgresStorageProvider
+      ? new PostgresConsentStore(storage.pool)
+      : new MemoryConsentStore();
   // Legitimate-relationship consent exemption (NHS s251 is the reference case).
   // Generic default OFF — a deployment opts in via CONSENT_DIRECT_CARE_EXEMPTION
   // and may set the purpose it applies to (CONSENT_EXEMPTION_PURPOSE, default
@@ -593,9 +695,10 @@ async function main(): Promise<void> {
   // a non-NHS deployment (CONSENT_SUBJECT_TYPES=Customer) checks `customer:<id>`,
   // not `patient:<id>`. Single entry (validated above); snake-cased; unset →
   // ConsentService default 'patient'.
-  const exemptionSubjectType = consentSubjectTypes && consentSubjectTypes.length > 0
-    ? toSnakeCase(consentSubjectTypes[0]!)
-    : undefined;
+  const exemptionSubjectType =
+    consentSubjectTypes && consentSubjectTypes.length > 0
+      ? toSnakeCase(consentSubjectTypes[0]!)
+      : undefined;
   const consentService = new ConsentService(consentStore, authorizationService, {
     directCareExemptionEnabled: exemptionEnabled,
     ...(process.env['CONSENT_EXEMPTION_PURPOSE']
@@ -615,15 +718,28 @@ async function main(): Promise<void> {
   const actionEventPublisher: ActionEventPublisher = {
     async publishObjectChange(changeType, objectType, objectId, _before, _after, cause, ctx) {
       const version = 1; // Actions don't track version; use placeholder
-      const eventCause = { actionType: cause.actionType, actionId: cause.actionId, actor: cause.actor };
-      if (changeType === 'created') await emitter.emitObjectCreated(ctx, objectType, objectId, version, eventCause);
-      else if (changeType === 'updated') await emitter.emitObjectUpdated(ctx, objectType, objectId, version, {}, eventCause);
-      else if (changeType === 'deleted') await emitter.emitObjectDeleted(ctx, objectType, objectId, version, eventCause);
+      const eventCause = {
+        actionType: cause.actionType,
+        actionId: cause.actionId,
+        actor: cause.actor,
+      };
+      if (changeType === 'created')
+        await emitter.emitObjectCreated(ctx, objectType, objectId, version, eventCause);
+      else if (changeType === 'updated')
+        await emitter.emitObjectUpdated(ctx, objectType, objectId, version, {}, eventCause);
+      else if (changeType === 'deleted')
+        await emitter.emitObjectDeleted(ctx, objectType, objectId, version, eventCause);
     },
     async publishLinkChange(changeType, linkType, linkId, fromId, toId, cause, ctx) {
-      const eventCause = { actionType: cause.actionType, actionId: cause.actionId, actor: cause.actor };
-      if (changeType === 'created') await emitter.emitLinkCreated(ctx, linkType, linkId, fromId, toId, 1, eventCause);
-      else if (changeType === 'deleted') await emitter.emitLinkDeleted(ctx, linkType, linkId, fromId, toId, 1, eventCause);
+      const eventCause = {
+        actionType: cause.actionType,
+        actionId: cause.actionId,
+        actor: cause.actor,
+      };
+      if (changeType === 'created')
+        await emitter.emitLinkCreated(ctx, linkType, linkId, fromId, toId, 1, eventCause);
+      else if (changeType === 'deleted')
+        await emitter.emitLinkDeleted(ctx, linkType, linkId, fromId, toId, 1, eventCause);
     },
   };
   // ── Side-effect handler (webhooks + CloudEvents after action commit) ──
@@ -655,7 +771,10 @@ async function main(): Promise<void> {
   });
 
   const actionExecutor = new ActionExecutor({
-    storage, security, cel, auditWriter,
+    storage,
+    security,
+    cel,
+    auditWriter,
     eventPublisher: actionEventPublisher,
     consentManager: consentService,
     sideEffectHandler,
@@ -668,9 +787,10 @@ async function main(): Promise<void> {
   // ── Object Sets ──
   // Persistent (durable across restarts, shared across pods) when backed by
   // PostgreSQL; in-memory otherwise.
-  const objectSetStore = (storage instanceof PostgresStorageProvider)
-    ? new PostgresObjectSetStore(storage.pool)
-    : new InMemoryObjectSetStore();
+  const objectSetStore =
+    storage instanceof PostgresStorageProvider
+      ? new PostgresObjectSetStore(storage.pool)
+      : new InMemoryObjectSetStore();
   const objectSetManager = new ObjectSetManager(objectSetStore, objectManager);
 
   // ── Connector Registry ──
@@ -680,7 +800,9 @@ async function main(): Promise<void> {
   const connectorRegistry = createDefaultRegistry();
   for (const cm of connectorManifests) {
     if (connectorRegistry.has(cm.connector)) {
-      logger.info(`Connector: '${cm.config['datasource'] ?? cm.connector}' (${cm.connector}) from pack '${cm.packName}'`);
+      logger.info(
+        `Connector: '${cm.config['datasource'] ?? cm.connector}' (${cm.connector}) from pack '${cm.packName}'`,
+      );
     } else {
       logger.warn(`Connector: unknown type '${cm.connector}' in pack '${cm.packName}', skipping`);
     }
@@ -695,6 +817,7 @@ async function main(): Promise<void> {
     authorizationService,
     authenticator,
     consentService,
+    consentExemptTypes,
     storage,
     manifestRegistry,
     objectSetManager,
@@ -722,7 +845,11 @@ async function main(): Promise<void> {
   // ── GraphQL (Apollo Server + WebSocket Subscriptions) ──
   // Single executable schema shared by both Apollo (HTTP) and graphql-ws (WS)
   // transports. This guarantees mutations and subscriptions use the same PubSub.
-  const { server: apolloServer, pubsub, executableSchema } = createGraphQLServer({ schema, deps, isDev });
+  const {
+    server: apolloServer,
+    pubsub,
+    executableSchema,
+  } = createGraphQLServer({ schema, deps, isDev });
 
   // WebSocket server for GraphQL subscriptions (graphql-ws protocol)
   const wsServer = new WebSocketServer({
@@ -743,14 +870,20 @@ async function main(): Promise<void> {
         // even though every other surface is open. Production still requires a
         // token (fail closed below).
         if (isDev) {
-          const user = await extractUser({ headers: {} } as import('express').Request, authenticator, isDev);
+          const user = await extractUser(
+            { headers: {} } as import('express').Request,
+            authenticator,
+            isDev,
+          );
           return { authenticated: true, user };
         }
         return { authenticated: false, error: 'Missing Authorization in connection params' };
       }
       try {
         const user = await extractUser(
-          { headers: { authorization: token.startsWith('Bearer ') ? token : `Bearer ${token}` } } as import('express').Request,
+          {
+            headers: { authorization: token.startsWith('Bearer ') ? token : `Bearer ${token}` },
+          } as import('express').Request,
           authenticator,
           isDev,
         );
@@ -780,9 +913,11 @@ async function main(): Promise<void> {
         const key = (ctx as { extra?: object }).extra ?? ctx;
         const count = subscriptionCounts.get(key) ?? 0;
         if (count >= MAX_SUBSCRIPTIONS_PER_CONNECTION) {
-          return [new GraphQLError('Subscription limit exceeded', {
-            extensions: { code: 'RATE_LIMITED' },
-          })];
+          return [
+            new GraphQLError('Subscription limit exceeded', {
+              extensions: { code: 'RATE_LIMITED' },
+            }),
+          ];
         }
         subscriptionCounts.set(key, count + 1);
         return undefined; // proceed normally
@@ -815,10 +950,15 @@ async function main(): Promise<void> {
   app.use(helmet({ contentSecurityPolicy: isDev ? false : undefined }));
 
   // CORS: restrict origins in production (fail-closed), allow-all in dev
-  const corsOrigins = process.env['CORS_ALLOWED_ORIGINS']?.split(',').map(s => s.trim()).filter(Boolean);
+  const corsOrigins = process.env['CORS_ALLOWED_ORIGINS']
+    ?.split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
   if (!isDev && (!corsOrigins || corsOrigins.length === 0)) {
     // Production: deny all cross-origin requests when not configured
-    logger.warn('WARNING: CORS_ALLOWED_ORIGINS not set — all cross-origin requests will be denied. Set CORS_ALLOWED_ORIGINS if a frontend needs API access.');
+    logger.warn(
+      'WARNING: CORS_ALLOWED_ORIGINS not set — all cross-origin requests will be denied. Set CORS_ALLOWED_ORIGINS if a frontend needs API access.',
+    );
     app.use(cors({ origin: false }));
   } else if (!isDev) {
     app.use(cors({ origin: corsOrigins, credentials: true }));
@@ -832,7 +972,11 @@ async function main(): Promise<void> {
   // (auth+JWKS work is expensive; this gate runs before identity extraction)
   // Only per-IP (principal) limiting — no global tenant cap for unauthenticated traffic.
   // Explicit undefined suppresses defaults from shallow merge in both limiter constructors.
-  const ipLimiterConfig = { tenant: undefined, principal: { windowMs: 60_000, maxRequests: 300 }, clientApp: undefined };
+  const ipLimiterConfig = {
+    tenant: undefined,
+    principal: { windowMs: 60_000, maxRequests: 300 },
+    clientApp: undefined,
+  };
   const ipRateLimiter: RateLimiter = redisClient
     ? new RedisRateLimiter(redisClient, { config: ipLimiterConfig, keyPrefix: 'rl:ip:' })
     : new SlidingWindowRateLimiter(ipLimiterConfig);
@@ -842,12 +986,17 @@ async function main(): Promise<void> {
       const result = await ipRateLimiter.check({ tenantId: 'global', principalId: ip });
       if (!result.allowed) {
         res.setHeader('Retry-After', String(Math.ceil((result.resetAt - Date.now()) / 1000)));
-        res.status(429).json({ error: { code: 'RATE_LIMITED', message: 'Too many requests', retryable: true } });
+        res
+          .status(429)
+          .json({ error: { code: 'RATE_LIMITED', message: 'Too many requests', retryable: true } });
         return;
       }
     } catch (err) {
       // Fail open: rate limiter error should not block requests
-      logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'IP rate limiter error, failing open');
+      logger.warn(
+        { err: err instanceof Error ? err.message : 'unknown' },
+        'IP rate limiter error, failing open',
+      );
     }
     next();
   });
@@ -856,13 +1005,17 @@ async function main(): Promise<void> {
   app.use(metricsMiddleware);
   // Block external access to /metrics — Prometheus ServiceMonitor scrapes pod
   // directly (bypassing ingress). Requests through ingress carry X-Forwarded-For.
-  app.get('/metrics', (req, res, next) => {
-    if (!isDev && req.headers['x-forwarded-for']) {
-      res.status(404).end();
-      return;
-    }
-    next();
-  }, metricsEndpoint);
+  app.get(
+    '/metrics',
+    (req, res, next) => {
+      if (!isDev && req.headers['x-forwarded-for']) {
+        res.status(404).end();
+        return;
+      }
+      next();
+    },
+    metricsEndpoint,
+  );
   const stopHealthGauge = startStorageHealthGauge(storage);
 
   // ── Health check ──
@@ -894,7 +1047,11 @@ async function main(): Promise<void> {
   // Register Prometheus gauges for loaded packs
   for (const info of packInfos) {
     packLoaded.set(
-      { name: info.manifest.name, version: info.manifest.version, origin: info.external ? 'external' : 'primary' },
+      {
+        name: info.manifest.name,
+        version: info.manifest.version,
+        origin: info.external ? 'external' : 'primary',
+      },
       1,
     );
   }
@@ -902,7 +1059,7 @@ async function main(): Promise<void> {
   // GET /admin/packs — introspection of loaded domain packs
   app.get('/admin/packs', (_req, res) => {
     res.json({
-      packs: packInfos.map(info => ({
+      packs: packInfos.map((info) => ({
         name: info.manifest.name,
         version: info.manifest.version,
         namespace: info.manifest.namespace,
@@ -911,8 +1068,8 @@ async function main(): Promise<void> {
         objectTypes: info.typeCounts.objectTypes,
         linkTypes: info.typeCounts.linkTypes,
         actionTypes: info.typeCounts.actionTypes,
-        connectors: connectorManifests.filter(c => c.packName === info.manifest.name).length,
-        permissions: (info.manifest.permissions ?? []).filter(f => f.endsWith('.fga')).length,
+        connectors: connectorManifests.filter((c) => c.packName === info.manifest.name).length,
+        permissions: (info.manifest.permissions ?? []).filter((f) => f.endsWith('.fga')).length,
       })),
       totals: {
         objectTypes: schema.objectTypes.length,
@@ -933,7 +1090,10 @@ async function main(): Promise<void> {
           const user = await extractUser(req, authenticator, isDev);
 
           // Rate limit check
-          const rlResult = await rateLimiter.check({ tenantId: user.tenantId, principalId: user.id } as RateLimitIdentity);
+          const rlResult = await rateLimiter.check({
+            tenantId: user.tenantId,
+            principalId: user.id,
+          } as RateLimitIdentity);
           if (!rlResult.allowed) {
             throw new GraphQLError(`Rate limit exceeded (by ${rlResult.exceededBy})`, {
               extensions: {
@@ -947,7 +1107,12 @@ async function main(): Promise<void> {
           return buildResolverContext(user, deps);
         } catch (err) {
           // Map auth failures to proper GraphQL errors with 401 status
-          if (err && typeof err === 'object' && 'status' in err && (err as { status: number }).status === 401) {
+          if (
+            err &&
+            typeof err === 'object' &&
+            'status' in err &&
+            (err as { status: number }).status === 401
+          ) {
             throw new GraphQLError('Authentication required', {
               extensions: {
                 code: 'UNAUTHENTICATED',
@@ -975,10 +1140,21 @@ async function main(): Promise<void> {
         const user = await extractUser(req, authenticator, isDev);
 
         // Rate limit check
-        const rlResult = await rateLimiter.check({ tenantId: user.tenantId, principalId: user.id } as RateLimitIdentity);
+        const rlResult = await rateLimiter.check({
+          tenantId: user.tenantId,
+          principalId: user.id,
+        } as RateLimitIdentity);
         if (!rlResult.allowed) {
           res.setHeader('Retry-After', String(Math.ceil((rlResult.resetAt - Date.now()) / 1000)));
-          res.status(429).json({ error: { code: 'RATE_LIMITED', message: `Rate limit exceeded (by ${rlResult.exceededBy})`, retryable: true } });
+          res
+            .status(429)
+            .json({
+              error: {
+                code: 'RATE_LIMITED',
+                message: `Rate limit exceeded (by ${rlResult.exceededBy})`,
+                retryable: true,
+              },
+            });
           return;
         }
 
@@ -994,8 +1170,15 @@ async function main(): Promise<void> {
         const result = await route.handler(restReq, ctx);
         res.status(result.status).json(result.body);
       } catch (err) {
-        if (err && typeof err === 'object' && 'status' in err && (err as { status: number }).status === 401) {
-          res.status(401).json({ error: { code: 'UNAUTHENTICATED', message: 'Authentication required' } });
+        if (
+          err &&
+          typeof err === 'object' &&
+          'status' in err &&
+          (err as { status: number }).status === 401
+        ) {
+          res
+            .status(401)
+            .json({ error: { code: 'UNAUTHENTICATED', message: 'Authentication required' } });
           return;
         }
         logger.error({ err: err instanceof Error ? err.message : 'unknown' }, 'REST handler error');
@@ -1026,100 +1209,133 @@ async function main(): Promise<void> {
   // cdmEnabled/fhirEnabled were resolved above (before GraphQL schema build) so
   // the REST mount, GraphQL SDL, and GraphQL resolvers all gate identically. ──
   if (cdmEnabled) {
-  const cdmHandler = createCdmRouter({ deps });
-  // Public metadata: profile, compatibility matrix, gap register (non-sensitive
-  // schema mapping info — mirrors the public openapi.json endpoint).
-  // Registered for both GET and HEAD so the advertised contract holds before
-  // the authenticated catch-all below.
-  const cdmMetadataHandler: express.RequestHandler = async (req, res) => {
-    const result = await cdmHandler({ method: req.method, path: 'metadata', query: {} });
-    for (const [key, value] of Object.entries(result.headers)) res.setHeader(key, value);
-    res.status(result.status).json(result.body);
-  };
-  app.get('/api/v1/cdm/metadata', cdmMetadataHandler);
-  app.head('/api/v1/cdm/metadata', cdmMetadataHandler);
-  // Authenticated data projections.
-  app.all('/api/v1/cdm/*splat', async (req, res) => {
-    try {
-      authorizationService.clearFieldCache();
-      const user = await extractUser(req, authenticator, isDev);
+    const cdmHandler = createCdmRouter({ deps });
+    // Public metadata: profile, compatibility matrix, gap register (non-sensitive
+    // schema mapping info — mirrors the public openapi.json endpoint).
+    // Registered for both GET and HEAD so the advertised contract holds before
+    // the authenticated catch-all below.
+    const cdmMetadataHandler: express.RequestHandler = async (req, res) => {
+      const result = await cdmHandler({ method: req.method, path: 'metadata', query: {} });
+      for (const [key, value] of Object.entries(result.headers)) res.setHeader(key, value);
+      res.status(result.status).json(result.body);
+    };
+    app.get('/api/v1/cdm/metadata', cdmMetadataHandler);
+    app.head('/api/v1/cdm/metadata', cdmMetadataHandler);
+    // Authenticated data projections.
+    app.all('/api/v1/cdm/*splat', async (req, res) => {
+      try {
+        authorizationService.clearFieldCache();
+        const user = await extractUser(req, authenticator, isDev);
 
-      const rlResult = await rateLimiter.check({ tenantId: user.tenantId, principalId: user.id } as RateLimitIdentity);
-      if (!rlResult.allowed) {
-        res.setHeader('Retry-After', String(Math.ceil((rlResult.resetAt - Date.now()) / 1000)));
-        res.status(429).json({ error: { code: 429, message: 'Rate limit exceeded' } });
-        return;
-      }
+        const rlResult = await rateLimiter.check({
+          tenantId: user.tenantId,
+          principalId: user.id,
+        } as RateLimitIdentity);
+        if (!rlResult.allowed) {
+          res.setHeader('Retry-After', String(Math.ceil((rlResult.resetAt - Date.now()) / 1000)));
+          res.status(429).json({ error: { code: 429, message: 'Rate limit exceeded' } });
+          return;
+        }
 
-      const result = await cdmHandler({
-        method: req.method,
-        path: req.path.replace(/^\/api\/v1\/cdm/, ''),
-        query: req.query as Record<string, string>,
-        user,
-      });
-      for (const [key, value] of Object.entries(result.headers)) {
-        res.setHeader(key, value);
+        const result = await cdmHandler({
+          method: req.method,
+          path: req.path.replace(/^\/api\/v1\/cdm/, ''),
+          query: req.query as Record<string, string>,
+          user,
+        });
+        for (const [key, value] of Object.entries(result.headers)) {
+          res.setHeader(key, value);
+        }
+        // Dataset-export routes return a pre-serialised string (NDJSON/CSV) with
+        // their own Content-Type; send it raw rather than JSON-encoding it.
+        if (typeof result.body === 'string') {
+          res.status(result.status).send(result.body);
+        } else {
+          res.status(result.status).json(result.body);
+        }
+      } catch (err) {
+        if (
+          err &&
+          typeof err === 'object' &&
+          'status' in err &&
+          (err as { status: number }).status === 401
+        ) {
+          res.status(401).json({ error: { code: 401, message: 'Authentication required' } });
+          return;
+        }
+        logger.error({ err: err instanceof Error ? err.message : 'unknown' }, 'CDM handler error');
+        res.status(500).json({ error: { code: 500, message: 'Internal server error' } });
       }
-      // Dataset-export routes return a pre-serialised string (NDJSON/CSV) with
-      // their own Content-Type; send it raw rather than JSON-encoding it.
-      if (typeof result.body === 'string') {
-        res.status(result.status).send(result.body);
-      } else {
-        res.status(result.status).json(result.body);
-      }
-    } catch (err) {
-      if (err && typeof err === 'object' && 'status' in err && (err as { status: number }).status === 401) {
-        res.status(401).json({ error: { code: 401, message: 'Authentication required' } });
-        return;
-      }
-      logger.error({ err: err instanceof Error ? err.message : 'unknown' }, 'CDM handler error');
-      res.status(500).json({ error: { code: 500, message: 'Internal server error' } });
-    }
-  });
+    });
   } // end cdm capability gate
 
   // ── FHIR at /fhir/* — mounted only when a pack declares the `fhir` capability ──
   if (fhirEnabled) {
-  const fhirBaseUrl = process.env['FHIR_BASE_URL'] ?? `http://localhost:${PORT}/fhir`;
-  if (!isDev && !process.env['FHIR_BASE_URL']) {
-    logger.warn('WARNING: FHIR_BASE_URL not set — Bundle fullUrl links will use http://localhost. Set FHIR_BASE_URL to the externally routable address.');
-  }
-  const fhirHandler = createFhirRouter({ deps, baseUrl: fhirBaseUrl });
-  app.all('/fhir/*splat', async (req, res) => {
-    try {
-      authorizationService.clearFieldCache();
-      const user = await extractUser(req, authenticator, isDev);
-
-      // Rate limit check
-      const rlResult = await rateLimiter.check({ tenantId: user.tenantId, principalId: user.id } as RateLimitIdentity);
-      if (!rlResult.allowed) {
-        res.setHeader('Retry-After', String(Math.ceil((rlResult.resetAt - Date.now()) / 1000)));
-        res.status(429).json({ resourceType: 'OperationOutcome', issue: [{ severity: 'error', code: 'throttled', diagnostics: 'Rate limit exceeded' }] });
-        return;
-      }
-
-      const fhirReq = {
-        method: req.method,
-        path: req.path.replace(/^\/fhir/, ''),
-        query: req.query as Record<string, string>,
-        user,
-      };
-      const result = await fhirHandler(fhirReq);
-      if (result.headers) {
-        for (const [key, value] of Object.entries(result.headers)) {
-          res.setHeader(key, value);
-        }
-      }
-      res.status(result.status).json(result.body);
-    } catch (err) {
-      if (err && typeof err === 'object' && 'status' in err && (err as { status: number }).status === 401) {
-        res.status(401).json({ resourceType: 'OperationOutcome', issue: [{ severity: 'error', code: 'login', diagnostics: 'Authentication required' }] });
-        return;
-      }
-      logger.error({ err: err instanceof Error ? err.message : 'unknown' }, 'FHIR handler error');
-      res.status(500).json({ resourceType: 'OperationOutcome', issue: [{ severity: 'fatal', code: 'exception', diagnostics: 'Internal server error' }] });
+    const fhirBaseUrl = process.env['FHIR_BASE_URL'] ?? `http://localhost:${PORT}/fhir`;
+    if (!isDev && !process.env['FHIR_BASE_URL']) {
+      logger.warn(
+        'WARNING: FHIR_BASE_URL not set — Bundle fullUrl links will use http://localhost. Set FHIR_BASE_URL to the externally routable address.',
+      );
     }
-  });
+    const fhirHandler = createFhirRouter({ deps, baseUrl: fhirBaseUrl });
+    app.all('/fhir/*splat', async (req, res) => {
+      try {
+        authorizationService.clearFieldCache();
+        const user = await extractUser(req, authenticator, isDev);
+
+        // Rate limit check
+        const rlResult = await rateLimiter.check({
+          tenantId: user.tenantId,
+          principalId: user.id,
+        } as RateLimitIdentity);
+        if (!rlResult.allowed) {
+          res.setHeader('Retry-After', String(Math.ceil((rlResult.resetAt - Date.now()) / 1000)));
+          res
+            .status(429)
+            .json({
+              resourceType: 'OperationOutcome',
+              issue: [{ severity: 'error', code: 'throttled', diagnostics: 'Rate limit exceeded' }],
+            });
+          return;
+        }
+
+        const fhirReq = {
+          method: req.method,
+          path: req.path.replace(/^\/fhir/, ''),
+          query: req.query as Record<string, string>,
+          user,
+        };
+        const result = await fhirHandler(fhirReq);
+        if (result.headers) {
+          for (const [key, value] of Object.entries(result.headers)) {
+            res.setHeader(key, value);
+          }
+        }
+        res.status(result.status).json(result.body);
+      } catch (err) {
+        if (
+          err &&
+          typeof err === 'object' &&
+          'status' in err &&
+          (err as { status: number }).status === 401
+        ) {
+          res
+            .status(401)
+            .json({
+              resourceType: 'OperationOutcome',
+              issue: [{ severity: 'error', code: 'login', diagnostics: 'Authentication required' }],
+            });
+          return;
+        }
+        logger.error({ err: err instanceof Error ? err.message : 'unknown' }, 'FHIR handler error');
+        res
+          .status(500)
+          .json({
+            resourceType: 'OperationOutcome',
+            issue: [{ severity: 'fatal', code: 'exception', diagnostics: 'Internal server error' }],
+          });
+      }
+    });
   } // end fhir capability gate
 
   // ── Graceful shutdown ──
@@ -1138,11 +1354,16 @@ async function main(): Promise<void> {
       try {
         await Promise.race([
           eventBus.disconnect(),
-          new Promise<void>((_, reject) => setTimeout(() => reject(new Error('timeout')), SHUTDOWN_TIMEOUT_MS)),
+          new Promise<void>((_, reject) =>
+            setTimeout(() => reject(new Error('timeout')), SHUTDOWN_TIMEOUT_MS),
+          ),
         ]);
         logger.info('EventBus: disconnected');
       } catch (err) {
-        logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'EventBus disconnect error');
+        logger.warn(
+          { err: err instanceof Error ? err.message : 'unknown' },
+          'EventBus disconnect error',
+        );
       }
     }
     // Close Redis connection (distributed rate limiting) with timeout
@@ -1150,11 +1371,16 @@ async function main(): Promise<void> {
       try {
         await Promise.race([
           redisClient.quit(),
-          new Promise<void>((_, reject) => setTimeout(() => reject(new Error('timeout')), SHUTDOWN_TIMEOUT_MS)),
+          new Promise<void>((_, reject) =>
+            setTimeout(() => reject(new Error('timeout')), SHUTDOWN_TIMEOUT_MS),
+          ),
         ]);
         logger.info('Redis: disconnected');
       } catch (err) {
-        logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'Redis disconnect error');
+        logger.warn(
+          { err: err instanceof Error ? err.message : 'unknown' },
+          'Redis disconnect error',
+        );
       }
     }
     if (storage instanceof PostgresStorageProvider) {
@@ -1176,7 +1402,9 @@ async function main(): Promise<void> {
 
   const mode = isDev ? 'DEVELOPMENT' : 'PRODUCTION';
   const imageRevision = process.env['GIT_REVISION'] ?? 'unknown';
-  logger.info(`Open Foundry API gateway [${mode}] listening at http://localhost:${PORT} (rev: ${imageRevision.slice(0, 8)})`);
+  logger.info(
+    `Open Foundry API gateway [${mode}] listening at http://localhost:${PORT} (rev: ${imageRevision.slice(0, 8)})`,
+  );
   logger.info(`  GraphQL:  http://localhost:${PORT}/graphql`);
   logger.info(`  WS Subs:  ws://localhost:${PORT}/graphql`);
   logger.info(`  REST:     http://localhost:${PORT}/api/v1/`);
@@ -1274,7 +1502,7 @@ function assertFgaModelCoverage(
     if (relations && !relations.has(mapping.relation)) {
       warnings.push(
         `type '${mapping.objectType}' is missing relation '${mapping.relation}' ` +
-        `(checked when executing action ${actionName}) — that action will be denied`,
+          `(checked when executing action ${actionName}) — that action will be denied`,
       );
     }
   }
@@ -1282,13 +1510,13 @@ function assertFgaModelCoverage(
   if (warnings.length > 0) {
     logger.warn(
       `Authorization model: action relations are missing, so these actions are denied:\n` +
-      `${warnings.map(w => `  - ${w}`).join('\n')}\n${guidance}`,
+        `${warnings.map((w) => `  - ${w}`).join('\n')}\n${guidance}`,
     );
   }
 
   if (fatal.length === 0) return;
 
-  const detail = fatal.map(p => `  - ${p}`).join('\n');
+  const detail = fatal.map((p) => `  - ${p}`).join('\n');
   if (isDev) {
     logger.warn(
       `Authorization model coverage gaps (allow-all stub in dev, but these WILL break production):\n${detail}\n${guidance}`,
@@ -1304,22 +1532,20 @@ function deriveActionAuthzMappings(
   schema: import('@openfoundry/odl').ParsedSchema,
 ): Map<string, ActionAuthzMapping> {
   const mappings = new Map<string, ActionAuthzMapping>();
-  const objectTypeNames = new Set(schema.objectTypes.map(o => o.name));
+  const objectTypeNames = new Set(schema.objectTypes.map((o) => o.name));
 
   // Relation names come from @openfoundry/odl so the runtime checks exactly what
   // the generated model declares. Deriving them independently here is what let
   // the two drift (the generator strips words matching ObjectType names, so
   // adding a `Transfer` ObjectType silently renamed TransferWard's relation from
   // can_transfer to can_transfer_ward while this checked can_transfer).
-  const objectTypeNamesForPerm = new Set(schema.objectTypes.map(o => o.name));
+  const objectTypeNamesForPerm = new Set(schema.objectTypes.map((o) => o.name));
   for (const action of schema.actionTypes) {
     const relation = actionPermissionRelation(action, objectTypeNamesForPerm);
 
     // Find first @param field that references an ObjectType (the authorization target)
-    const paramFields = action.fields.filter(f =>
-      f.directives.some(d => d.kind === 'param'),
-    );
-    const objectParam = paramFields.find(f => objectTypeNames.has(f.type.name));
+    const paramFields = action.fields.filter((f) => f.directives.some((d) => d.kind === 'param'));
+    const objectParam = paramFields.find((f) => objectTypeNames.has(f.type.name));
     if (!objectParam) continue;
 
     mappings.set(action.name, {
@@ -1374,7 +1600,10 @@ export function fgaDslToJson(dsl: string): FgaAuthorizationModel {
       const def: FgaTypeDef = { type: currentType };
       if (Object.keys(relations).length > 0) {
         def.relations = relations;
-        const metaRelations: Record<string, { directly_related_user_types: Array<{ type: string }> }> = {};
+        const metaRelations: Record<
+          string,
+          { directly_related_user_types: Array<{ type: string }> }
+        > = {};
         for (const [rel, types] of Object.entries(metadata)) {
           if (types.directly_related_user_types.length > 0) {
             metaRelations[rel] = types;
@@ -1392,7 +1621,13 @@ export function fgaDslToJson(dsl: string): FgaAuthorizationModel {
 
   for (const line of lines) {
     const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('model') || trimmed.startsWith('schema')) continue;
+    if (
+      !trimmed ||
+      trimmed.startsWith('#') ||
+      trimmed.startsWith('model') ||
+      trimmed.startsWith('schema')
+    )
+      continue;
 
     const typeMatch = trimmed.match(/^type\s+(\w+)$/);
     if (typeMatch) {
