@@ -87,6 +87,8 @@ export interface SideEffectExecutionResult {
   success: boolean;
   attempts: number;
   error?: string;
+  /** True for a webhook template or configuration failure (see WebhookConfigError). */
+  configError?: boolean;
 }
 
 // ---------------------------------------------------------------------------

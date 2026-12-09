@@ -61,6 +61,8 @@ import type {
 
 const TOKEN_SENTINEL = 'sentinel-token-c0ffee';
 const SECRET_SENTINEL = 'sentinel-secret-x-9d2e';
+/** A secret carried in the resolved URL path (a Slack-style webhook token). */
+const URL_SECRET = 'url-secret-41c-sentinel';
 
 const REQ_CTX: RequestContext = {
   tenantId: 'trust-01',
@@ -324,4 +326,88 @@ rollback:
     expect(JSON.stringify(failure)).not.toContain(TOKEN_SENTINEL);
     expect(captured.lines.join('\n')).not.toContain(TOKEN_SENTINEL);
   });
+
+  it('fails the action under LOG_AND_CONTINUE when a template fails, and logs a warning with no value', async () => {
+    vi.stubEnv('SECRET_X', SECRET_SENTINEL);
+    // A template failure is deterministic, so the action fails under every policy.
+    const manifest: ActionManifest = {
+      action: 'HoldInvoice',
+      version: 1,
+      reversible: false,
+      preconditions: [],
+      effects: [],
+      sideEffects: [
+        {
+          name: 'holdInvoice',
+          type: 'webhook',
+          config: {
+            url: 'https://erp.test/hold',
+            headers: { Authorization: 'Bearer ${SECRET_X}' },
+            body: {},
+          },
+        },
+      ],
+      rollback: { onSideEffectFailure: 'LOG_AND_CONTINUE' },
+    };
+    const httpClient = createRecordingHttpClient(200);
+
+    const result = await buildExecutor(httpClient, createAuditWriter()).execute(
+      manifest,
+      PARAMS,
+      ACTOR,
+      ACTION_CTX,
+      EMPTY_SCHEMA,
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.errors.map((e) => e.message).join('\n')).toContain('SECRET_X');
+    expect(httpClient.calls).toHaveLength(0);
+    expect(JSON.stringify(result)).not.toContain(SECRET_SENTINEL);
+    const logged = captured.lines.join('\n');
+    expect(logged).toContain('holdInvoice');
+    expect(logged).toContain(result.actionId);
+    expect(logged).not.toContain(SECRET_SENTINEL);
+  });
+
+  it.each(['LOG_AND_CONTINUE', 'ROLLBACK_ALL'])(
+    'keeps the url secret and the token out of every record when the transport throws (%s)',
+    async (policy) => {
+      vi.stubEnv('ACTIONS_URL', `https://actions.trust.test/hook/${URL_SECRET}`);
+      // One attempt, so no backoff delay is needed.
+      const yaml = withPolicy(HOLD_INVOICE_YAML, policy).replace(
+        '    type: webhook\n',
+        '    type: webhook\n    retries: 1\n',
+      );
+      const parsed = parseActionManifest(yaml);
+      expect(parsed.valid).toBe(true);
+      // Mirrors undici: the error text carries the full URL and the headers.
+      const httpClient: HttpClient = {
+        async post(url, _body, options): Promise<HttpResponse> {
+          throw Object.assign(
+            new TypeError(
+              `Request cannot be constructed from a URL that includes credentials: ${url} ${JSON.stringify(options?.headers)}`,
+            ),
+            { code: 'ERR_INVALID_URL' },
+          );
+        },
+      };
+      const auditWriter = createAuditWriter();
+
+      const result = await buildExecutor(httpClient, auditWriter).execute(
+        parsed.manifest!,
+        PARAMS,
+        ACTOR,
+        ACTION_CTX,
+        EMPTY_SCHEMA,
+      );
+
+      const logged = captured.lines.join('\n');
+      expect(logged).toContain('ERR_INVALID_URL');
+      for (const secret of [URL_SECRET, TOKEN_SENTINEL]) {
+        expect(JSON.stringify(result)).not.toContain(secret);
+        expect(JSON.stringify(auditWriter.records)).not.toContain(secret);
+        expect(logged).not.toContain(secret);
+      }
+    },
+  );
 });

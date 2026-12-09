@@ -14,9 +14,7 @@ import type { SideEffect } from '../../parser/types.js';
 // Mock HTTP client
 // ---------------------------------------------------------------------------
 
-function createMockHttpClient(
-  responses?: HttpResponse[],
-): HttpClient & { calls: Array<{ url: string; body: unknown }> } {
+function createMockHttpClient(responses?: HttpResponse[]): HttpClient & { calls: Array<{ url: string; body: unknown }> } {
   const queue = [...(responses ?? [{ status: 200 }])];
   const calls: Array<{ url: string; body: unknown }> = [];
 
@@ -34,10 +32,7 @@ function createMockHttpClient(
   };
 }
 
-function createFailingHttpClient(
-  failures: number,
-  thenStatus = 200,
-): HttpClient & { calls: Array<{ url: string; body: unknown }> } {
+function createFailingHttpClient(failures: number, thenStatus = 200): HttpClient & { calls: Array<{ url: string; body: unknown }> } {
   let callCount = 0;
   const calls: Array<{ url: string; body: unknown }> = [];
 
@@ -146,7 +141,9 @@ describe('SideEffectExecutor', () => {
       expect(results).toHaveLength(1);
       expect(results[0]!.success).toBe(false);
       expect(results[0]!.attempts).toBe(3);
-      expect(results[0]!.error).toContain('Connection failed');
+      // The client's own message is not surfaced (it can carry the URL).
+      expect(results[0]!.error).toContain('Webhook request failed');
+      expect(results[0]!.error).not.toContain('Connection failed');
     });
 
     it('uses exponential backoff between retries', async () => {
@@ -154,7 +151,11 @@ describe('SideEffectExecutor', () => {
       const executor = new SideEffectExecutor({ httpClient });
 
       const start = Date.now();
-      await executor.executeAll([WEBHOOK_SIDE_EFFECT], {}, 'LOG_AND_CONTINUE');
+      await executor.executeAll(
+        [WEBHOOK_SIDE_EFFECT],
+        {},
+        'LOG_AND_CONTINUE',
+      );
       const elapsed = Date.now() - start;
 
       // Should have some delay from backoff (200ms + 400ms = 600ms minimum,
@@ -188,7 +189,11 @@ describe('SideEffectExecutor', () => {
       const httpClient = createMockHttpClient();
       const executor = new SideEffectExecutor({ httpClient }); // no eventBus
 
-      const results = await executor.executeAll([EVENT_SIDE_EFFECT], {}, 'LOG_AND_CONTINUE');
+      const results = await executor.executeAll(
+        [EVENT_SIDE_EFFECT],
+        {},
+        'LOG_AND_CONTINUE',
+      );
 
       expect(results).toHaveLength(1);
       expect(results[0]!.success).toBe(false);
@@ -243,7 +248,11 @@ describe('SideEffectExecutor', () => {
         retries: 3, // This is ignored for RETRY_INDEFINITELY
       };
 
-      const resultPromise = executor.executeAll([sideEffect], {}, 'RETRY_INDEFINITELY');
+      const resultPromise = executor.executeAll(
+        [sideEffect],
+        {},
+        'RETRY_INDEFINITELY',
+      );
 
       // Advance timers to flush all backoff delays
       for (let i = 0; i < 10; i++) {
@@ -666,10 +675,10 @@ describe('SideEffectExecutor webhook templating (ct patch 1)', () => {
       const httpClient = createScriptedHttpClient([503]);
       const executor = new SideEffectExecutor({ httpClient });
 
-      const results = await executor.executeAll(
+      const results = await executeWithFakeTimers(
+        executor,
         [webhook({ url: 'https://erp.test/hold', body: {} })],
         TEMPLATE_CONTEXT,
-        'LOG_AND_CONTINUE',
       );
 
       expect(results[0]!.success).toBe(false);
@@ -681,10 +690,10 @@ describe('SideEffectExecutor webhook templating (ct patch 1)', () => {
       const httpClient = createScriptedHttpClient([429, 200]);
       const executor = new SideEffectExecutor({ httpClient });
 
-      const results = await executor.executeAll(
+      const results = await executeWithFakeTimers(
+        executor,
         [webhook({ url: 'https://erp.test/hold', body: {} })],
         TEMPLATE_CONTEXT,
-        'LOG_AND_CONTINUE',
       );
 
       expect(results[0]!.success).toBe(true);
@@ -727,6 +736,204 @@ describe('SideEffectExecutor webhook templating (ct patch 1)', () => {
         'LOG_AND_CONTINUE',
       );
       expect(JSON.stringify(transport)).not.toContain(TOKEN_SENTINEL);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Webhook hardening (ct patch 1 review)
+// ---------------------------------------------------------------------------
+
+const URL_SECRET = 'url-secret-41c-sentinel';
+
+/**
+ * Runs the side-effects with fake timers, so retry backoff does not wait in
+ * real time. Every backoff delay is flushed before the result is awaited.
+ */
+async function executeWithFakeTimers(
+  executor: SideEffectExecutor,
+  sideEffects: SideEffect[],
+  context: Record<string, unknown>,
+  policy: 'LOG_AND_CONTINUE' | 'ROLLBACK_ALL' = 'LOG_AND_CONTINUE',
+) {
+  vi.useFakeTimers();
+  try {
+    const pending = executor.executeAll(sideEffects, context, policy);
+    await vi.runAllTimersAsync();
+    return await pending;
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
+describe('SideEffectExecutor webhook hardening (ct patch 1 review)', () => {
+  beforeEach(() => {
+    vi.stubEnv('WEBHOOK_ENV_ALLOWLIST', 'ACTIONS_TOKEN,ACTIONS_URL');
+    vi.stubEnv('ACTIONS_TOKEN', TOKEN_SENTINEL);
+    vi.stubEnv('ACTIONS_URL', 'https://actions.trust.test');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  describe('header values', () => {
+    it.each([
+      ['a NUL', 'a\u0000b'],
+      ['a DEL', 'a\u007fb'],
+      ['a tab', 'a\tb'],
+      ['a carriage return', 'a\rb'],
+      ['a character above U+00FF', 'aĀb'],
+    ])(
+      'refuses a param-derived header value with %s, with no request sent',
+      async (_label, value) => {
+        const httpClient = createScriptedHttpClient([200]);
+        const results = await executeWithFakeTimers(
+          new SideEffectExecutor({ httpClient }),
+          [webhook({ url: 'https://erp.test/hold', headers: { 'X-Reason': 'params.reason' } })],
+          { params: { reason: value } },
+        );
+
+        expect(results[0]!.success).toBe(false);
+        expect(results[0]!.attempts).toBe(1);
+        expect(httpClient.calls).toHaveLength(0);
+        expect(results[0]!.error).toContain('X-Reason');
+      },
+    );
+
+    it('refuses a placeholder value that contains a NUL, with no request sent', async () => {
+      // Passed as the executor's env: process.env would cut the value at the NUL.
+      const env = { WEBHOOK_ENV_ALLOWLIST: 'ACTIONS_TOKEN', ACTIONS_TOKEN: 'tok\u0000en' };
+      const httpClient = createScriptedHttpClient([200]);
+      const results = await executeWithFakeTimers(
+        new SideEffectExecutor({ httpClient, env }),
+        [
+          webhook({
+            url: 'https://erp.test/hold',
+            headers: { Authorization: 'Bearer ${ACTIONS_TOKEN}' },
+          }),
+        ],
+        TEMPLATE_CONTEXT,
+      );
+
+      expect(results[0]!.success).toBe(false);
+      expect(results[0]!.error).toContain('Authorization');
+      expect(httpClient.calls).toHaveLength(0);
+    });
+
+    it('sends one content-type header, and the manifest value wins', async () => {
+      const httpClient = createScriptedHttpClient([200]);
+      const results = await executeWithFakeTimers(
+        new SideEffectExecutor({ httpClient }),
+        [webhook({ url: 'https://erp.test/hold', headers: { 'content-type': 'text/plain' } })],
+        TEMPLATE_CONTEXT,
+      );
+
+      expect(results[0]!.success).toBe(true);
+      const headers = httpClient.calls[0]!.headers!;
+      const contentTypes = Object.entries(headers).filter(
+        ([name]) => name.toLowerCase() === 'content-type',
+      );
+      expect(contentTypes).toEqual([['content-type', 'text/plain']]);
+    });
+  });
+
+  describe('answers that are retried or not followed', () => {
+    it.each([408, 425, 429, 503])(
+      'retries a %i answer and succeeds on the next attempt',
+      async (status) => {
+        const httpClient = createScriptedHttpClient([status, 200]);
+        const results = await executeWithFakeTimers(
+          new SideEffectExecutor({ httpClient }),
+          [webhook({ url: 'https://erp.test/hold', body: {} })],
+          TEMPLATE_CONTEXT,
+        );
+
+        expect(results[0]!.success).toBe(true);
+        expect(results[0]!.attempts).toBe(2);
+      },
+    );
+
+    it.each([301, 302, 307, 308])(
+      'treats a %i redirect as a failure: it is not retried or followed',
+      async (status) => {
+        const httpClient = createScriptedHttpClient([status, 200]);
+        const results = await executeWithFakeTimers(
+          new SideEffectExecutor({ httpClient }),
+          [webhook({ url: 'https://erp.test/hold', body: {} })],
+          TEMPLATE_CONTEXT,
+        );
+
+        expect(results[0]!.success).toBe(false);
+        expect(results[0]!.attempts).toBe(1);
+        expect(httpClient.calls).toHaveLength(1);
+        expect(results[0]!.error).toContain(String(status));
+      },
+    );
+  });
+
+  describe('url validation', () => {
+    it.each([
+      ['a non-http scheme', 'ftp://files.test/hold'],
+      ['embedded credentials', 'https://user:pw-sentinel-9@erp.test/hold'],
+      ['text that is not a url', 'not a url'],
+    ])(
+      'refuses %s with no request sent, and keeps the url out of the result',
+      async (_label, url) => {
+        vi.stubEnv('ACTIONS_URL', url);
+        const httpClient = createScriptedHttpClient([200]);
+        const results = await executeWithFakeTimers(
+          new SideEffectExecutor({ httpClient }),
+          [webhook({ url: '${ACTIONS_URL}', body: {} })],
+          TEMPLATE_CONTEXT,
+        );
+
+        expect(results[0]!.success).toBe(false);
+        expect(results[0]!.attempts).toBe(1);
+        expect(httpClient.calls).toHaveLength(0);
+        expect(results[0]!.error).toContain('Webhook URL is invalid');
+        const text = JSON.stringify(results);
+        expect(text).not.toContain('pw-sentinel-9');
+        expect(text).not.toContain('files.test');
+        expect(text).not.toContain('erp.test');
+      },
+    );
+  });
+
+  describe('transport failures', () => {
+    it('keeps the url, the token and the error message out of the result, and retries', async () => {
+      vi.stubEnv('ACTIONS_URL', `https://actions.trust.test/hook/${URL_SECRET}`);
+      const seen: string[] = [];
+      // Mirrors undici: the message carries the full URL and the request headers.
+      const httpClient = {
+        async post(url: string, _body: unknown, options?: { headers?: Record<string, string> }) {
+          seen.push(url);
+          throw Object.assign(
+            new TypeError(`fetch failed: ${url} ${JSON.stringify(options?.headers)}`),
+            { code: 'ECONNREFUSED' },
+          );
+        },
+      };
+      const results = await executeWithFakeTimers(
+        new SideEffectExecutor({ httpClient }),
+        [
+          webhook({
+            url: '${ACTIONS_URL}/hold',
+            headers: { Authorization: 'Bearer ${ACTIONS_TOKEN}' },
+            body: {},
+          }),
+        ],
+        TEMPLATE_CONTEXT,
+      );
+
+      expect(seen).toHaveLength(3);
+      expect(results[0]!.success).toBe(false);
+      expect(results[0]!.attempts).toBe(3);
+      expect(results[0]!.error).toContain('ECONNREFUSED');
+      const text = JSON.stringify(results);
+      expect(text).not.toContain(URL_SECRET);
+      expect(text).not.toContain(TOKEN_SENTINEL);
+      expect(text).not.toContain('actions.trust.test');
     });
   });
 });

@@ -93,6 +93,11 @@ export interface SideEffectHandler {
 export interface SideEffectResult {
   success: boolean;
   error?: string;
+  /**
+   * True when the failure is a webhook template or configuration error. Such a
+   * failure is deterministic, so the action fails under every rollback policy.
+   */
+  configError?: boolean;
 }
 
 // ---------------------------------------------------------------------------

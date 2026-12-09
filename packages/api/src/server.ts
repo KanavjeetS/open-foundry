@@ -104,6 +104,7 @@ import {
 } from './governance/index.js';
 import type { RateLimiter, RateLimitIdentity } from './governance/index.js';
 import { toSnakeCase } from './utils.js';
+import { createWebhookHttpClient } from './webhook-http-client.js';
 import {
   metricsMiddleware,
   metricsEndpoint,
@@ -743,23 +744,8 @@ async function main(): Promise<void> {
     },
   };
   // ── Side-effect handler (webhooks + CloudEvents after action commit) ──
-  const sideEffectHttpClient: SideEffectHttpClient = {
-    async post(url, body, options) {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), options?.timeoutMs ?? 10_000);
-      try {
-        const resp = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...options?.headers },
-          body: JSON.stringify(body),
-          signal: controller.signal,
-        });
-        return { status: resp.status };
-      } finally {
-        clearTimeout(timeout);
-      }
-    },
-  };
+  // Redirects are not followed (see webhook-http-client.ts).
+  const sideEffectHttpClient: SideEffectHttpClient = createWebhookHttpClient();
   const sideEffectBus: SideEffectEventBus = {
     async emit(event) {
       await eventBus.publish(event as unknown as import('@openfoundry/spi').CloudEvent);

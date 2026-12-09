@@ -36,10 +36,14 @@ import type {
  *
  * Performs structural validation. If a schema is provided, also performs
  * cross-reference validation (action name, link types, object types, params).
+ *
+ * `options.env` is the environment that webhook ${NAME} checks read, the same
+ * source the executor reads. It defaults to process.env.
  */
 export function parseActionManifest(
   yamlContent: string,
   schema?: ParsedSchema,
+  options: { env?: Readonly<Record<string, string | undefined>> } = {},
 ): ManifestValidationResult {
   const errors: ManifestIssue[] = [];
   const warnings: ManifestIssue[] = [];
@@ -104,8 +108,9 @@ export function parseActionManifest(
   };
 
   // Webhook templates: URL placeholders and references, header names and
-  // values. Refused here, at load time, not when the action runs.
-  validateWebhookConfigs(manifest, schema, errors);
+  // values. Refusals are errors. A placeholder the allow-list does not cover
+  // is a warning here, and the send is refused when the action runs.
+  validateWebhookConfigs(manifest, schema, errors, warnings, options.env ?? process.env);
 
   // Step 8: Cross-reference with schema if provided
   if (schema) {

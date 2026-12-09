@@ -12,6 +12,9 @@
  *
  * The same functions run at manifest parse time (validateWebhookConfigs) and
  * at execution time (SideEffectExecutor), so both agree on what is allowed.
+ * Parse time reports a refused variable as a warning: the bundled packs must
+ * still load on a deployment that does not set the allow-list. Execution
+ * refuses the send.
  */
 
 import type { ParsedSchema } from '@openfoundry/odl';
@@ -28,6 +31,9 @@ export const WEBHOOK_ENV_ALLOWLIST_VAR = 'WEBHOOK_ENV_ALLOWLIST';
 /** A dot-path reference such as "invoice.erpName" (at least one dot). */
 const DOT_PATH = /^[A-Za-z_]\w*(?:\.\w+)+$/;
 
+/** A bare name, used for an effect's target or endpoint. */
+const NAME_PATH = /^[A-Za-z_]\w*(?:\.\w+)*$/;
+
 /** A well-formed ${NAME} placeholder. */
 const PLACEHOLDER = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 
@@ -39,13 +45,19 @@ const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 
 const CR_OR_LF = /[\r\n]/;
 
+/** C0 control characters and DEL. A header value or URL may not contain any. */
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR = /[\x00-\x1f\x7f]/;
+
+/** A character above U+00FF cannot be sent in a header value. */
+const ABOVE_LATIN1 = /[^\x00-\xff]/;
+
 /** Root names that a webhook URL may never reference. */
 const RESERVED_ROOTS = ['params', 'actor', 'action', 'now'] as const;
 
 /**
- * A template failure that a retry cannot fix: a bad placeholder, an
- * unlisted variable, a refused header, or a 4xx answer from the receiver.
- * SideEffectExecutor does not retry these.
+ * A template failure that a retry cannot fix: a 4xx answer from the receiver,
+ * a redirect, or any WebhookConfigError. SideEffectExecutor does not retry these.
  */
 export class NonRetryableSideEffectError extends Error {
   readonly retryable = false;
@@ -53,6 +65,20 @@ export class NonRetryableSideEffectError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'NonRetryableSideEffectError';
+  }
+}
+
+/**
+ * A webhook configuration or template failure: an unlisted or unset variable,
+ * a malformed URL, a refused header. It is deterministic, so the action fails
+ * under every rollback policy. Messages never contain a resolved value.
+ */
+export class WebhookConfigError extends NonRetryableSideEffectError {
+  readonly configError = true;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'WebhookConfigError';
   }
 }
 
@@ -93,17 +119,17 @@ export function substitutePlaceholders(
   allowlist: ReadonlySet<string>,
 ): string {
   if (!placeholderNames(value).wellFormed) {
-    throw new NonRetryableSideEffectError(`${where} contains a malformed \${...} placeholder.`);
+    throw new WebhookConfigError(`${where} contains a malformed \${...} placeholder.`);
   }
   return value.replace(PLACEHOLDER, (_whole, name: string) => {
     if (!allowlist.has(name)) {
-      throw new NonRetryableSideEffectError(
+      throw new WebhookConfigError(
         `${where} uses environment variable ${name}, which is not on ${WEBHOOK_ENV_ALLOWLIST_VAR}.`,
       );
     }
     const resolved = env[name];
     if (resolved === undefined || resolved === '') {
-      throw new NonRetryableSideEffectError(
+      throw new WebhookConfigError(
         `${where} uses environment variable ${name}, which is allow-listed but not set.`,
       );
     }
@@ -187,7 +213,8 @@ export function resolveBodyTemplate(
 /**
  * Resolves one header value. A value that is exactly one reference becomes
  * the referenced scalar. Otherwise ${NAME} placeholders are substituted.
- * The result may not contain CR or LF, and must not be an object or missing.
+ * The result may not contain a control character (C0 or DEL) or a character
+ * above U+00FF, and must not be an object or missing.
  */
 export function resolveHeaderValue(
   name: string,
@@ -197,7 +224,7 @@ export function resolveHeaderValue(
   allowlist: ReadonlySet<string>,
 ): string {
   if (typeof value !== 'string') {
-    throw new NonRetryableSideEffectError(`Header "${name}" must be a string.`);
+    throw new WebhookConfigError(`Header "${name}" must be a string.`);
   }
 
   let resolved: string;
@@ -205,10 +232,10 @@ export function resolveHeaderValue(
   if (ref.found) {
     const current = ref.value;
     if (current === null || current === undefined) {
-      throw new NonRetryableSideEffectError(`Header "${name}" references a value that is not set.`);
+      throw new WebhookConfigError(`Header "${name}" references a value that is not set.`);
     }
     if (typeof current === 'object') {
-      throw new NonRetryableSideEffectError(`Header "${name}" must resolve to a scalar value.`);
+      throw new WebhookConfigError(`Header "${name}" must resolve to a scalar value.`);
     }
     resolved = String(current);
   } else {
@@ -216,11 +243,46 @@ export function resolveHeaderValue(
   }
 
   if (CR_OR_LF.test(resolved)) {
-    throw new NonRetryableSideEffectError(
+    throw new WebhookConfigError(
       `Header "${name}" resolves to a value containing a line break; the request was not sent.`,
     );
   }
+  if (CONTROL_CHAR.test(resolved) || ABOVE_LATIN1.test(resolved)) {
+    throw new WebhookConfigError(
+      `Header "${name}" resolves to a value with a control character or a character above U+00FF; the request was not sent.`,
+    );
+  }
   return resolved;
+}
+
+/**
+ * Checks a resolved webhook URL before any request is made. It must parse,
+ * use http or https, and carry no username or password. The message never
+ * contains the URL, which may hold a secret in its path or query.
+ */
+export function assertWebhookUrl(url: string): void {
+  if (CR_OR_LF.test(url)) {
+    throw new WebhookConfigError('Webhook URL contains a line break; the request was not sent.');
+  }
+  if (CONTROL_CHAR.test(url)) {
+    throw new WebhookConfigError(
+      'Webhook URL is invalid: it contains a control character; the request was not sent.',
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new WebhookConfigError(
+      'Webhook URL is invalid: it must be an http or https URL with no username or password.',
+    );
+  }
+  const schemeOk = parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  if (!schemeOk || parsed.username !== '' || parsed.password !== '') {
+    throw new WebhookConfigError(
+      'Webhook URL is invalid: it must be an http or https URL with no username or password.',
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -228,47 +290,53 @@ export function resolveHeaderValue(
 // ---------------------------------------------------------------------------
 
 /**
+ * Collects the dot-path references among the string leaves of a value, at
+ * any depth.
+ */
+function collectReferences(value: unknown, out: string[]): void {
+  if (typeof value === 'string') {
+    if (isReference(value)) out.push(value);
+  } else if (Array.isArray(value)) {
+    value.forEach((item) => collectReferences(item, out));
+  } else if (value !== null && typeof value === 'object') {
+    Object.values(value as Record<string, unknown>).forEach((item) => collectReferences(item, out));
+  }
+}
+
+/**
  * Collects the dot-path references in a webhook's body and header values.
  * The executor pre-resolves these as link paths, as it does for event data.
  */
 export function webhookReferencePaths(config: Record<string, unknown>): string[] {
   const paths: string[] = [];
-  const visit = (value: unknown): void => {
-    if (typeof value === 'string') {
-      if (isReference(value)) paths.push(value);
-    } else if (Array.isArray(value)) {
-      value.forEach(visit);
-    } else if (value !== null && typeof value === 'object') {
-      Object.values(value as Record<string, unknown>).forEach(visit);
-    }
-  };
-  visit(config['body']);
+  collectReferences(config['body'], paths);
   const headers = config['headers'];
   if (headers && typeof headers === 'object' && !Array.isArray(headers)) {
-    Object.values(headers as Record<string, unknown>).forEach(visit);
+    collectReferences(headers, paths);
   }
   return paths;
 }
 
 /**
- * Checks every webhook side-effect in a manifest and appends issues to
- * `errors`. Runs at parse and load time, so a refused template never reaches
- * execution.
+ * Checks every webhook side-effect in a manifest. Refusals are appended to
+ * `errors`; unlisted or unset variables are appended to `warnings`, since the
+ * run-time check refuses them when the action runs. The allow-list and the
+ * values come from `env`, the same source the executor reads.
  *
- * - The URL may hold literal text and allow-listed ${NAME} placeholders only.
- *   A dot-path that starts with a param, object, actor or action name is refused.
- * - Headers must have token names and string values. Their placeholders must
- *   be allow-listed.
+ * - The URL may hold literal text and ${NAME} placeholders only. A dot-path
+ *   that starts with a param, object, actor or action name is refused.
+ * - Headers must have token names and string values.
  * - The body is not checked here. ${...} in a body is literal text.
  */
 export function validateWebhookConfigs(
   manifest: ActionManifest,
   schema: ParsedSchema | undefined,
   errors: ManifestIssue[],
+  warnings: ManifestIssue[] = [],
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): void {
   const allowlist = parseEnvAllowlist(env[WEBHOOK_ENV_ALLOWLIST_VAR]);
-  const paramNames = schemaParamNames(manifest, schema);
+  const roots = referencedRoots(manifest, schemaParamNames(manifest, schema));
 
   manifest.sideEffects.forEach((se, index) => {
     if (se.type !== 'webhook') return;
@@ -285,9 +353,7 @@ export function validateWebhookConfigs(
         path: `${path}.url`,
       });
     } else {
-      checkUrl(url, `${path}.url`, allowlist, errors, () =>
-        referencedRoots(manifest, index, paramNames),
-      );
+      checkUrl(url, `${path}.url`, allowlist, env, errors, warnings, roots);
     }
 
     // Headers
@@ -322,7 +388,7 @@ export function validateWebhookConfigs(
         });
         continue;
       }
-      checkPlaceholders(value, headerPath, allowlist, errors);
+      checkPlaceholders(value, headerPath, allowlist, env, errors, warnings);
     }
   });
 }
@@ -337,28 +403,38 @@ function schemaParamNames(manifest: ActionManifest, schema: ParsedSchema | undef
 }
 
 /**
- * Roots that a URL may not reference: the reserved names, the action's
- * params, and any root that a dot-path elsewhere in the manifest uses (the
- * manifest's own effects, preconditions and other side-effects).
+ * Roots that a webhook URL may not reference: the reserved names, the action's
+ * params, and the names the manifest binds through its structure. Those are
+ * the effect targets and link endpoints, the consent subject, the dot-paths
+ * in effect expressions, in webhook bodies and headers, and in event data.
+ *
+ * Free text is not a binding and adds no roots: event types, precondition
+ * errors and conditions. A dot-path in a URL is never resolved at run time,
+ * so only a name the manifest actually uses can be mistaken for a reference.
  */
-function referencedRoots(
-  manifest: ActionManifest,
-  webhookIndex: number,
-  paramNames: ReadonlySet<string>,
-): Set<string> {
+function referencedRoots(manifest: ActionManifest, paramNames: ReadonlySet<string>): Set<string> {
   const roots = new Set<string>([...RESERVED_ROOTS, ...paramNames]);
-  const others = {
-    effects: manifest.effects,
-    preconditions: manifest.preconditions,
-    sideEffects: manifest.sideEffects.map((se, index) => {
-      if (index !== webhookIndex) return se;
-      const { url: _url, ...rest } = se.config;
-      return { ...se, config: rest };
-    }),
+  const addBinding = (value: unknown): void => {
+    if (typeof value === 'string' && NAME_PATH.test(value)) roots.add(value.split('.')[0]!);
   };
-  const otherText = JSON.stringify(others);
-  for (const match of otherText.matchAll(/(?<![A-Za-z0-9_.-])([A-Za-z_]\w*)\.\w/g)) {
-    roots.add(match[1]!);
+  const addReferences = (value: unknown): void => {
+    const refs: string[] = [];
+    collectReferences(value, refs);
+    for (const ref of refs) roots.add(ref.split('.')[0]!);
+  };
+
+  for (const effect of manifest.effects) {
+    const e = effect as unknown as Record<string, unknown>;
+    for (const key of ['target', 'from', 'to', 'subject']) addBinding(e[key]);
+    addReferences(e['set']);
+    addReferences(e['properties']);
+  }
+  for (const se of manifest.sideEffects) {
+    if (se.type === 'webhook') {
+      for (const ref of webhookReferencePaths(se.config)) roots.add(ref.split('.')[0]!);
+    } else if (se.type === 'event') {
+      addReferences(se.config['data']);
+    }
   }
   return roots;
 }
@@ -367,15 +443,16 @@ function checkUrl(
   url: string,
   path: string,
   allowlist: ReadonlySet<string>,
+  env: Readonly<Record<string, string | undefined>>,
   errors: ManifestIssue[],
-  rootsFor: () => Set<string>,
+  warnings: ManifestIssue[],
+  roots: ReadonlySet<string>,
 ): void {
-  checkPlaceholders(url, path, allowlist, errors);
+  checkPlaceholders(url, path, allowlist, env, errors, warnings);
 
   // Dot-paths in the URL that start with a forbidden root. The literal text
   // around a placeholder is not examined, so ${NAME}-only URLs are unaffected.
   const withoutPlaceholders = url.replace(PLACEHOLDER, '');
-  const roots = rootsFor();
   for (const match of withoutPlaceholders.matchAll(URL_REFERENCE)) {
     const root = match[1]!;
     if (roots.has(root)) {
@@ -396,7 +473,9 @@ function checkPlaceholders(
   value: string,
   path: string,
   allowlist: ReadonlySet<string>,
+  env: Readonly<Record<string, string | undefined>>,
   errors: ManifestIssue[],
+  warnings: ManifestIssue[],
 ): void {
   const { names, wellFormed } = placeholderNames(value);
   if (!wellFormed) {
@@ -409,10 +488,21 @@ function checkPlaceholders(
   }
   for (const name of names) {
     if (!allowlist.has(name)) {
-      errors.push({
-        severity: 'error',
+      warnings.push({
+        severity: 'warning',
         code: 'WEBHOOK_ENV_NOT_ALLOWED',
-        message: `${path} uses environment variable ${name}, which is not on ${WEBHOOK_ENV_ALLOWLIST_VAR}.`,
+        message:
+          `${path} uses environment variable ${name}, which is not on ${WEBHOOK_ENV_ALLOWLIST_VAR}. ` +
+          'The action will be refused when it runs.',
+        path,
+      });
+    } else if (!env[name]) {
+      warnings.push({
+        severity: 'warning',
+        code: 'WEBHOOK_ENV_UNSET',
+        message:
+          `${path} uses environment variable ${name}, which is allow-listed but not set. ` +
+          'The action will be refused when it runs.',
         path,
       });
     }

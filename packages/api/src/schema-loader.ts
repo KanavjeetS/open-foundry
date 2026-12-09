@@ -353,6 +353,11 @@ function loadPackActions(
     const result = parseActionManifest(yamlContent);
     if (result.valid && result.manifest) {
       manifests.set(result.manifest.action, result.manifest);
+      // A warning does not stop the load. For example, a webhook variable that
+      // is not allow-listed is refused when the action runs, not at boot.
+      for (const warning of result.warnings) {
+        logger.warn(`Schema loader: action manifest '${file}': ${warning.message}`);
+      }
     } else {
       // Structural errors are fatal — manifest must parse correctly
       const errors = result.errors.map((e) => e.message).join('; ');

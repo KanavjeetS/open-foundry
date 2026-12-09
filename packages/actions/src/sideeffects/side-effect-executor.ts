@@ -9,6 +9,7 @@
 import type { SideEffect, RollbackPolicy } from '../parser/types.js';
 import type { SideEffectHandler, SideEffectResult } from '../executor/types.js';
 import type {
+  HttpResponse,
   SideEffectExecutorConfig,
   SideEffectExecutionResult,
   WebhookConfig,
@@ -18,6 +19,8 @@ import type {
 import {
   NonRetryableSideEffectError,
   WEBHOOK_ENV_ALLOWLIST_VAR,
+  WebhookConfigError,
+  assertWebhookUrl,
   parseEnvAllowlist,
   resolveBodyTemplate,
   resolveHeaderValue,
@@ -39,6 +42,32 @@ const MAX_BACKOFF_CAP_MS = 30_000;
 
 /** Max attempts for RETRY_INDEFINITELY before giving up (safety valve). */
 const RETRY_INDEFINITELY_MAX = 100;
+
+/**
+ * HTTP answers that may succeed on a later attempt: request timeout, too
+ * early, rate limited, and every 5xx. Other 4xx answers will not change.
+ */
+function isRetryableStatus(status: number): boolean {
+  return status === 408 || status === 425 || status === 429 || status >= 500;
+}
+
+/**
+ * A generic description of a transport failure. The client's message can
+ * carry the full URL and the request headers (undici does), so only the
+ * error's name and code are reported, and only when they are plain words.
+ */
+function describeTransportFailure(err: unknown): string {
+  const plain = (value: unknown, pattern: RegExp): string | undefined =>
+    typeof value === 'string' && pattern.test(value) ? value : undefined;
+  const record = (value: unknown): Record<string, unknown> =>
+    value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+
+  const name = plain(record(err)['name'], /^\w+$/) ?? 'Error';
+  const code =
+    plain(record(err)['code'], /^[A-Z][A-Z0-9_]*$/) ??
+    plain(record(record(err)['cause'])['code'], /^[A-Z][A-Z0-9_]*$/);
+  return `Webhook request failed (${[name, code].filter(Boolean).join(', ')}).`;
+}
 
 // ---------------------------------------------------------------------------
 // SideEffectExecutor
@@ -66,7 +95,11 @@ export class SideEffectExecutor implements SideEffectHandler {
     const sideEffect: SideEffect = { name, type, config, retries };
     const policy = this.config.defaultPolicy ?? 'LOG_AND_CONTINUE';
     const result = await this.executeSingle(sideEffect, context, policy);
-    return { success: result.success, error: result.error };
+    return {
+      success: result.success,
+      error: result.error,
+      ...(result.configError ? { configError: true } : {}),
+    };
   }
 
   /**
@@ -107,6 +140,7 @@ export class SideEffectExecutor implements SideEffectHandler {
   ): Promise<SideEffectExecutionResult> {
     const maxRetries = this.getMaxRetries(sideEffect, policy);
     let lastError: string | undefined;
+    let configError = false;
     let attempts = 0;
 
     for (let attempt = 0; attempt < maxRetries; attempt++) {
@@ -133,8 +167,11 @@ export class SideEffectExecutor implements SideEffectHandler {
         };
       } catch (err) {
         lastError = err instanceof Error ? err.message : String(err);
-        // A refused template or a 4xx answer will fail the same way again.
-        if (err instanceof NonRetryableSideEffectError) break;
+        if (err instanceof NonRetryableSideEffectError) {
+          // A refused template or a 4xx answer will fail the same way again.
+          configError = err instanceof WebhookConfigError;
+          break;
+        }
       }
     }
 
@@ -144,6 +181,7 @@ export class SideEffectExecutor implements SideEffectHandler {
       success: false,
       attempts,
       error: lastError,
+      ...(configError ? { configError: true } : {}),
     };
   }
 
@@ -156,35 +194,48 @@ export class SideEffectExecutor implements SideEffectHandler {
     const allowlist = parseEnvAllowlist(env[WEBHOOK_ENV_ALLOWLIST_VAR]);
 
     if (typeof config.url !== 'string' || config.url === '') {
-      throw new NonRetryableSideEffectError('Webhook url is missing.');
+      throw new WebhookConfigError('Webhook url is missing.');
     }
     const url = substitutePlaceholders(config.url, 'Webhook URL', env, allowlist);
-    if (/[\r\n]/.test(url)) {
-      throw new NonRetryableSideEffectError(
-        'Webhook URL contains a line break; the request was not sent.',
-      );
-    }
+    assertWebhookUrl(url);
 
     // Everything is resolved before the first request, so a refused template
-    // sends nothing.
-    const headers: Record<string, string> = Object.fromEntries([
-      ['Content-Type', 'application/json'],
-      ...Object.entries(config.headers ?? {}).map(([name, value]) => [
-        name,
-        resolveHeaderValue(name, value, context, env, allowlist),
-      ]),
+    // sends nothing. Header names are case-insensitive: a manifest header
+    // replaces the default with the same name, so each name is sent once.
+    const headers = new Map<string, { name: string; value: string }>([
+      ['content-type', { name: 'Content-Type', value: 'application/json' }],
     ]);
+    for (const [name, value] of Object.entries(config.headers ?? {})) {
+      headers.set(name.toLowerCase(), {
+        name,
+        value: resolveHeaderValue(name, value, context, env, allowlist),
+      });
+    }
+    const headerRecord = Object.fromEntries(
+      [...headers.values()].map(({ name, value }) => [name, value]),
+    );
     const body = config.body !== undefined ? resolveBodyTemplate(config.body, context) : context;
 
-    const response = await this.config.httpClient.post(url, body, {
-      headers,
-      timeoutMs: config.timeoutMs ?? 10_000,
-    });
+    let response: HttpResponse;
+    try {
+      response = await this.config.httpClient.post(url, body, {
+        headers: headerRecord,
+        timeoutMs: config.timeoutMs ?? 10_000,
+      });
+    } catch (err) {
+      throw new Error(describeTransportFailure(err));
+    }
 
+    // Redirects are not followed. Following one would re-send the request,
+    // headers included, to a host the manifest did not name.
+    if (response.status >= 300 && response.status < 400) {
+      throw new NonRetryableSideEffectError(
+        `Webhook returned HTTP ${response.status}; redirects are not followed.`,
+      );
+    }
     if (response.status >= 400) {
       const message = `Webhook returned HTTP ${response.status}`;
-      // 429 and 5xx may succeed on a later attempt. Other 4xx answers will not.
-      if (response.status === 429 || response.status >= 500) {
+      if (isRetryableStatus(response.status)) {
         throw new Error(message);
       }
       throw new NonRetryableSideEffectError(message);
@@ -194,7 +245,10 @@ export class SideEffectExecutor implements SideEffectHandler {
   /**
    * Execute an event side-effect: emit CloudEvent to event bus.
    */
-  async executeEvent(config: CloudEventConfig, _context: Record<string, unknown>): Promise<void> {
+  async executeEvent(
+    config: CloudEventConfig,
+    _context: Record<string, unknown>,
+  ): Promise<void> {
     if (!this.config.eventBus) {
       throw new Error('Event bus not configured');
     }

@@ -19,6 +19,21 @@ import { loadDomainPacks } from '../schema-loader.js';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DOMAIN_PACKS_DIR = resolve(__dirname, '..', '..', '..', '..', 'domain-packs');
 
+describe('loadDomainPacks without a webhook allow-list', () => {
+  it('loads every bundled pack when WEBHOOK_ENV_ALLOWLIST is not set', async () => {
+    const saved = process.env['WEBHOOK_ENV_ALLOWLIST'];
+    delete process.env['WEBHOOK_ENV_ALLOWLIST'];
+    try {
+      const { packs, parsed } = await loadDomainPacks(DOMAIN_PACKS_DIR);
+
+      expect(packs.length).toBeGreaterThan(1);
+      expect(parsed.objectTypes.length).toBeGreaterThan(0);
+    } finally {
+      if (saved !== undefined) process.env['WEBHOOK_ENV_ALLOWLIST'] = saved;
+    }
+  });
+});
+
 describe('loadDomainPacks', () => {
   it('loads core pack alone', async () => {
     const { parsed, spiSchema, packs } = await loadDomainPacks(DOMAIN_PACKS_DIR, ['core']);

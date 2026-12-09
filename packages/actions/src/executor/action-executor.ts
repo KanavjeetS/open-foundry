@@ -305,9 +305,13 @@ export class ActionExecutor {
     // Step 6: SIDE-EFFECTS — execute inline with retry
     // ------------------------------------------------------------------
     if (this.config.sideEffectHandler && manifest.sideEffects.length > 0) {
-      // Side-effects see the effect context plus `action` (this execution's id
-      // and type), so webhook bodies and headers can reference action.id. The
-      // id is the one the audit record carries. Effects never see it.
+      // Side-effects see the effect context plus `action`: { id, type }, so
+      // webhook bodies and headers can reference action.id. The id is this
+      // execution's actionId, which the audit record carries as
+      // operation.actionId (the record's own id is `audit_<actionId>`). Effects
+      // never see it. Under ROLLBACK_ALL a failed side-effect returns before the
+      // audit record is written, so a receiver may hold an action.id that never
+      // reaches the audit trail.
       const sideEffectContext: Record<string, unknown> = {
         ...effectContext,
         action: { id: actionId, type: actionType },
@@ -327,8 +331,14 @@ export class ActionExecutor {
         );
 
         if (!seResult.success) {
+          logger.warn(
+            { actionId, sideEffect: se.name, error: seResult.error },
+            'Side-effect failed',
+          );
           const policy = manifest.rollback?.onSideEffectFailure ?? 'LOG_AND_CONTINUE';
-          if (policy === 'ROLLBACK_ALL') {
+          // A template or configuration failure is deterministic, so it fails
+          // the action under every policy and takes the compensation path.
+          if (policy === 'ROLLBACK_ALL' || seResult.configError) {
             // CQ-24: Attempt compensating transaction to undo committed effects.
             // Reverses both object and link effects using beforeStates snapshots.
             try {
