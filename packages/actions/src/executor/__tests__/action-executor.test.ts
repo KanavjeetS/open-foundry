@@ -1546,6 +1546,188 @@ effects:
   });
 
   // -------------------------------------------------------------------------
+  // Precondition refusals are audited as denied attempts (ct patch 5, D9)
+  // -------------------------------------------------------------------------
+
+  describe('precondition refusal audit', () => {
+    function dischargeParams(notes: string): Record<string, unknown> {
+      return { patient: patient._id, destination: 'HOME', notes };
+    }
+
+    it('audits a PRECONDITION_FAILED refusal as one denied record with its reason', async () => {
+      const { manifest } = parseActionManifest(DISCHARGE_PATIENT_YAML);
+      const result = await executor.execute(
+        manifest!,
+        dischargeParams('Attempted discharge'),
+        ACTOR,
+        ACTION_CTX,
+        NHS_SCHEMA,
+      );
+
+      expect(result.success).toBe(false);
+      expect(result.errors[0]!.code).toBe('PRECONDITION_FAILED');
+      expect(result.errors[0]!.message).toBe('Patient is not currently active');
+
+      expect(auditWriter.records).toHaveLength(1);
+      const record = auditWriter.records[0]!;
+      const detail = record.detail as Record<string, unknown>;
+      expect(record.id).toBe(`audit_${result.actionId}`);
+      expect(record.actor.id).toBe('dr-smith');
+      expect(record.actor.type).toBe('user');
+      expect(record.operation.type).toBe('action');
+      expect(record.operation.actionType).toBe('DischargePatient');
+      expect(record.operation.actionId).toBe(result.actionId);
+      expect(record.traceId).toBe('trace-001');
+      expect(detail['result']).toBe('denied');
+      expect(detail['denialReason']).toBe('Patient is not currently active');
+      expect(detail['errorCode']).toBe('PRECONDITION_FAILED');
+      expect(detail['failedPrecondition']).toEqual({
+        id: 'preconditions[0]',
+        message: 'Patient is not currently active',
+      });
+    });
+
+    it('audits a PRECONDITION_EVAL_ERROR refusal and omits the raw CEL error text', async () => {
+      const erroringCel: CelEvaluator = {
+        async evaluate(expression, variables) {
+          if (expression === "patient.status == 'ACTIVE'") {
+            return { error: 'no such key: status (value s3cret-param)' };
+          }
+          return createMockCelEvaluator().evaluate(expression, variables);
+        },
+      };
+      const evalExecutor = new ActionExecutor({
+        storage,
+        security: createAllowAllSecurity(),
+        cel: erroringCel,
+        auditWriter,
+      });
+
+      const { manifest } = parseActionManifest(DISCHARGE_PATIENT_YAML);
+      const result = await evalExecutor.execute(
+        manifest!,
+        dischargeParams('Eval error'),
+        ACTOR,
+        ACTION_CTX,
+        NHS_SCHEMA,
+      );
+
+      expect(result.success).toBe(false);
+      expect(result.errors[0]!.code).toBe('PRECONDITION_EVAL_ERROR');
+
+      expect(auditWriter.records).toHaveLength(1);
+      const record = auditWriter.records[0]!;
+      const detail = record.detail as Record<string, unknown>;
+      expect(detail['result']).toBe('denied');
+      expect(detail['errorCode']).toBe('PRECONDITION_EVAL_ERROR');
+      expect(detail['denialReason']).toBe('Patient is not currently active');
+      expect(detail['failedPrecondition']).toEqual({
+        id: 'preconditions[0]',
+        message: 'Patient is not currently active',
+      });
+      expect(record.operation.actionId).toBe(result.actionId);
+      expect(JSON.stringify(record)).not.toContain('no such key');
+    });
+
+    it('keeps the permission-refusal record shape unchanged', async () => {
+      const denyExecutor = new ActionExecutor({
+        storage,
+        security: createDenySecurity('No access'),
+        cel: createMockCelEvaluator(),
+        auditWriter,
+      });
+
+      const { manifest } = parseActionManifest(DISCHARGE_PATIENT_YAML);
+      const result = await denyExecutor.execute(
+        manifest!,
+        dischargeParams('Denied'),
+        ACTOR,
+        ACTION_CTX,
+        NHS_SCHEMA,
+      );
+
+      expect(result.errors[0]!.code).toBe('AUTHORIZATION_DENIED');
+      expect(auditWriter.records).toHaveLength(1);
+      const detail = auditWriter.records[0]!.detail as Record<string, unknown>;
+      expect(detail).toEqual({ result: 'denied', denialReason: 'No access' });
+    });
+
+    it('writes only the normal success record when the action succeeds', async () => {
+      const { manifest } = parseActionManifest(ADMIT_PATIENT_YAML);
+      const result = await executor.execute(
+        manifest!,
+        { patient: patient._id, ward: ward._id, consultant: consultant._id, bed: null, reason: 'Admit' },
+        ACTOR,
+        ACTION_CTX,
+        NHS_SCHEMA,
+      );
+
+      expect(result.success).toBe(true);
+      expect(auditWriter.records).toHaveLength(1);
+      expect(auditWriter.records[0]!.detail.result).toBe('success');
+    });
+
+    it('leaves the stored object state and version unchanged after a refusal', async () => {
+      const before = await storage.getObject(REQ_CTX, 'Patient', patient._id);
+
+      const { manifest } = parseActionManifest(DISCHARGE_PATIENT_YAML);
+      const result = await executor.execute(
+        manifest!,
+        dischargeParams('Attempted discharge'),
+        ACTOR,
+        ACTION_CTX,
+        NHS_SCHEMA,
+      );
+
+      expect(result.success).toBe(false);
+      const after = await storage.getObject(REQ_CTX, 'Patient', patient._id);
+      expect(after).toEqual(before);
+    });
+
+    it('still returns PRECONDITION_FAILED when the audit write throws', async () => {
+      const failingAudit: AuditWriter = {
+        async write() {
+          throw new Error('audit store unavailable');
+        },
+      };
+      const failingExecutor = new ActionExecutor({
+        storage,
+        security: createAllowAllSecurity(),
+        cel: createMockCelEvaluator(),
+        auditWriter: failingAudit,
+      });
+
+      const { manifest } = parseActionManifest(DISCHARGE_PATIENT_YAML);
+      const result = await failingExecutor.execute(
+        manifest!,
+        dischargeParams('Attempted discharge'),
+        ACTOR,
+        ACTION_CTX,
+        NHS_SCHEMA,
+      );
+
+      expect(result.success).toBe(false);
+      expect(result.errors[0]!.code).toBe('PRECONDITION_FAILED');
+      expect(result.errors[0]!.message).toBe('Patient is not currently active');
+    });
+
+    it('does not write supplied param values into the denial record', async () => {
+      const { manifest } = parseActionManifest(DISCHARGE_PATIENT_YAML);
+      const result = await executor.execute(
+        manifest!,
+        dischargeParams('s3cret-param'),
+        ACTOR,
+        ACTION_CTX,
+        NHS_SCHEMA,
+      );
+
+      expect(result.errors[0]!.code).toBe('PRECONDITION_FAILED');
+      expect(auditWriter.records).toHaveLength(1);
+      expect(JSON.stringify(auditWriter.records[0])).not.toContain('s3cret-param');
+    });
+  });
+
+  // -------------------------------------------------------------------------
   // Side effects
   // -------------------------------------------------------------------------
 

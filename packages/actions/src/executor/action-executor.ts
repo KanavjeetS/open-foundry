@@ -18,6 +18,7 @@ import type {
   RequestContext,
   DateTime,
   DataPurpose,
+  AuditDetail,
 } from '@openfoundry/spi';
 import type { ParsedSchema, ActionType } from '@openfoundry/odl';
 import { createLogger } from '@openfoundry/observability';
@@ -241,12 +242,18 @@ export class ActionExecutor {
     // (e.g. "patient.currentWard", "patient.currentBed").
     await this.preResolveLinkPaths(manifest, resolvedVariables, schema, reqCtx);
 
-    for (const precondition of manifest.preconditions) {
+    for (const [index, precondition] of manifest.preconditions.entries()) {
+      const failedPrecondition = { id: `preconditions[${index}]`, message: precondition.error };
       const result = await this.config.cel.evaluate(
         precondition.expr,
         resolvedVariables,
       );
       if (result.error) {
+        // Refusal evidence carries the manifest error text only, never the raw CEL error.
+        await this.auditDenied(actionId, actor, actionType, reqCtx, precondition.error, {
+          errorCode: 'PRECONDITION_EVAL_ERROR',
+          failedPrecondition,
+        });
         return failResult(actionId, [
           {
             code: 'PRECONDITION_EVAL_ERROR',
@@ -255,6 +262,10 @@ export class ActionExecutor {
         ]);
       }
       if (result.value !== true) {
+        await this.auditDenied(actionId, actor, actionType, reqCtx, precondition.error, {
+          errorCode: 'PRECONDITION_FAILED',
+          failedPrecondition,
+        });
         return failResult(actionId, [
           {
             code: 'PRECONDITION_FAILED',
@@ -991,11 +1002,13 @@ export class ActionExecutor {
   }
 
   /**
-   * Write an audit record for a denied action (authorize/consent stage).
+   * Write an audit record for a denied action (authorize, consent and
+   * precondition stages).
    * Denials return before the post-commit audit step, so without this the
    * immutable trail would record only successes — IG/security review needs
    * evidence of refused access too. Best-effort: audit failure never changes
-   * the action's response.
+   * the action's response. Param values are never written here; the
+   * precondition fields carry only the error code and the manifest error text.
    */
   private async auditDenied(
     actionId: string,
@@ -1003,10 +1016,24 @@ export class ActionExecutor {
     actionType: string,
     reqCtx: RequestContext,
     denialReason: string,
-    opts?: { consentDenied?: boolean; subjectId?: string },
+    opts?: {
+      consentDenied?: boolean;
+      subjectId?: string;
+      errorCode?: 'PRECONDITION_FAILED' | 'PRECONDITION_EVAL_ERROR';
+      failedPrecondition?: { id: string; message: string };
+    },
   ): Promise<void> {
     if (!this.config.auditWriter) return;
     try {
+      // AuditDetail (spi) does not declare the precondition fields yet; they are
+      // additive JSON keys, so widen the type locally rather than changing spi.
+      const detail: AuditDetail & Record<string, unknown> = {
+        result: 'denied',
+        denialReason,
+        ...(opts?.consentDenied ? { consentDecision: 'denied' as const } : {}),
+        ...(opts?.errorCode ? { errorCode: opts.errorCode } : {}),
+        ...(opts?.failedPrecondition ? { failedPrecondition: opts.failedPrecondition } : {}),
+      };
       await this.config.auditWriter.write({
         id: `audit_${actionId}`,
         timestamp: now(),
@@ -1018,11 +1045,7 @@ export class ActionExecutor {
           actionId,
           ...(opts?.subjectId ? { objectId: opts.subjectId } : {}),
         },
-        detail: {
-          result: 'denied',
-          denialReason,
-          ...(opts?.consentDenied ? { consentDecision: 'denied' as const } : {}),
-        },
+        detail,
       });
     } catch (err) {
       logger.warn({ err, actionId }, 'Failed to write denial audit record');
