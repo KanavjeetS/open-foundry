@@ -138,6 +138,9 @@ types must be too. Otherwise startup fails, naming the variable or the missing e
   the same rule. `:` and `#` are refused (`400 INVALID_ID`) because object ids become
   OpenFGA object ids, which OpenFGA rejects when they contain either character. Use `.`
   as the separator (`inv.fixture.000001`).
+  OpenFGA also limits an object string (the type, `:`, then the id) to 256 characters. An
+  id long enough to exceed that makes its tuple write fail: the row is still written, and
+  the tuple is counted in `tuples.failed`.
 - The tenant comes only from the token. A `tenantId` anywhere in the body is `400 TENANT_IN_BODY`.
 - Only declared, stored properties of schema types are accepted. Fields named
   `_*` or `id`, computed fields and link fields are `PROTECTED_FIELD`. A
@@ -200,7 +203,8 @@ is written. Tuples are minted only for a single bulk tenant (see Configuration).
 
 One audit record per batch, written after the commit, also for `400`, `403` and `409`
 responses. It records `actor.type = connector`, the counts, the object and link type
-names, the tuple counts and the error codes. It holds no ids and no property values.
+names, the tuple counts and the error codes. It holds no object or link ids and no property
+values; it does record the batch id and the actor id.
 A `413` is not audited, because no batch was accepted for processing. A caller refused
 at the gate gets at most one denied record per principal per minute, so a refused
 client cannot make the audit store grow without bound.
@@ -218,6 +222,11 @@ batch then reports them `unchanged`.
   index and type of a refusal may differ between them.
 - FGA object ids are global across tenants. Tuples are therefore enforced to a single
   tenant (see Relationship tuples); review this before any multi-tenant use.
+
+### Known limitations
+
+- The memory provider keys objects globally, so an `ID_CONFLICT` across tenants reveals
+  that an id exists in another tenant. Postgres keys rows per tenant. Development only.
 
 ### Keycloak client for the bridge
 
