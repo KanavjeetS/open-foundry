@@ -64,6 +64,8 @@ const HARD_MAX_OPS = 1000;
 const DEFAULT_MAX_BYTES = 4 * 1024 * 1024;
 const DEFAULT_ROLE = 'bridge';
 const MAX_STRING_BYTES = 64 * 1024;
+/** Deepest nesting of arrays and objects a JSON property value may have. */
+const MAX_JSON_DEPTH = 32;
 const MAX_ERRORS_IN_RESPONSE = 20;
 const MAX_FIELD_CHARS = 100;
 const DENIED_AUDIT_MAX_ENTRIES = 10_000;
@@ -532,21 +534,25 @@ function isCleanText(value: string): boolean {
 }
 
 /**
- * Every string in a JSON value, and every object key, is clean text. Walks with
- * an explicit stack so that a deeply nested value cannot exhaust the call stack.
+ * Every string in a JSON value, and every object key, is clean text, and the
+ * value nests no deeper than MAX_JSON_DEPTH containers. Walks with an explicit
+ * stack, so the check itself cannot exhaust the call stack. The depth cap keeps
+ * the store's recursive JSON serializer, which runs later, from overflowing.
  */
 function jsonIsClean(root: unknown): boolean {
-  const stack: unknown[] = [root];
+  const stack: { node: unknown; level: number }[] = [{ node: root, level: 0 }];
   while (stack.length > 0) {
-    const node = stack.pop();
+    const { node, level } = stack.pop()!;
     if (typeof node === 'string') {
       if (!isCleanText(node)) return false;
     } else if (Array.isArray(node)) {
-      for (const item of node) stack.push(item);
+      if (level + 1 > MAX_JSON_DEPTH) return false;
+      for (const item of node) stack.push({ node: item, level: level + 1 });
     } else if (node !== null && typeof node === 'object') {
+      if (level + 1 > MAX_JSON_DEPTH) return false;
       for (const [key, item] of Object.entries(node)) {
         if (!isCleanText(key)) return false;
-        stack.push(item);
+        stack.push({ node: item, level: level + 1 });
       }
     }
   }

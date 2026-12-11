@@ -257,6 +257,13 @@ function errorCodes(reply: Reply): string[] {
   return (reply.body.error.details.errors as { code: string }[]).map((e) => e.code);
 }
 
+/** A value of `levels` nested arrays around a string. */
+function nestArrays(levels: number): unknown {
+  let value: unknown = 'leaf';
+  for (let i = 0; i < levels; i++) value = [value];
+  return value;
+}
+
 // ─── Tests ───
 
 describe('parseBulkConfig', () => {
@@ -1097,6 +1104,37 @@ describe('POST /api/v1/bulk/upsert: stage C review fixes', () => {
     throttle.admit('p2', 61_000);
     throttle.admit('p3', 61_000);
     expect(throttle.size()).toBeLessThanOrEqual(2);
+  });
+
+  it('M3 refuses a JSON property nested 33 levels deep with 400 INVALID_VALUE, never a 500', async () => {
+    const r = await post(
+      h,
+      batch('b-deep', [invoiceOp('inv.deep.1', { amountEur: 1, payload: nestArrays(33) })]),
+    );
+    expect(r.status).toBe(400);
+    expect(r.body.error.code).toBe('VALIDATION_ERROR');
+    expect(r.body.error.details.errors).toEqual([
+      { index: 0, code: 'INVALID_VALUE', field: 'payload' },
+    ]);
+    expect(h.bulkSpy).not.toHaveBeenCalled();
+  });
+
+  it('M3b accepts a JSON property nested exactly 32 levels deep', async () => {
+    const r = await post(
+      h,
+      batch('b-deep32', [invoiceOp('inv.deep.32', { amountEur: 1, payload: nestArrays(32) })]),
+    );
+    expect(r.status).toBe(200);
+    expect(r.body.data.objects.created).toBe(1);
+  });
+
+  it('M3c leaves a wide JSON array alone: depth is capped, length is not', async () => {
+    const wide = Array.from({ length: 20_000 }, (_, i) => i);
+    const r = await post(
+      h,
+      batch('b-wide', [invoiceOp('inv.wide.1', { amountEur: 1, payload: wide })]),
+    );
+    expect(r.status).toBe(200);
   });
 
   it('B9 with compareProperty set, requires a value for it on every object (REQUIRED)', async () => {

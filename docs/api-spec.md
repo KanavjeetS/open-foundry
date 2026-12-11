@@ -141,7 +141,8 @@ types must be too. Otherwise startup fails, naming the variable or the missing e
 - The tenant comes only from the token. A `tenantId` anywhere in the body is `400 TENANT_IN_BODY`.
 - Only declared, stored properties of schema types are accepted. Fields named
   `_*` or `id`, computed fields and link fields are `PROTECTED_FIELD`. A
-  list-typed property is `UNSUPPORTED_TYPE`.
+  list-typed property is `UNSUPPORTED_TYPE`. A `JSON` value nests at most 32 levels of
+  arrays and objects; a deeper value is `INVALID_VALUE`. Its length is not limited.
 - `compareProperty` must be a declared property of every object type in the batch.
   An object whose stored value of it is equal is `unchanged` and gets no write and no version.
   Without it, an object is unchanged only when every declared property is equal.
