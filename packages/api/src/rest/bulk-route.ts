@@ -68,7 +68,10 @@ const MAX_FIELD_CHARS = 100;
 const DENIED_AUDIT_MAX_ENTRIES = 10_000;
 const MINUTE_MS = 60_000;
 
-const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,199}$/;
+// Batch, object and link ids. ':' and '#' are excluded: object ids become OpenFGA
+// object ids, and OpenFGA rejects them ("invalid 'object' field format"). Use '.' as
+// the separator, e.g. inv.fixture.000001.
+const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,199}$/;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const DATE_TIME_PATTERN =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/;

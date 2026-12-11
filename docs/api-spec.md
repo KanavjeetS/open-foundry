@@ -121,13 +121,15 @@ at startup, naming the variable.
 
 ```json
 {"batchId":"b-0001","compareProperty":"ontHash","operations":[
- {"op":"upsertObject","type":"Invoice","id":"inv:bpi:1","properties":{"amountEur":10.5}},
- {"op":"upsertLink","linkType":"BilledBy","from":"inv:bpi:1","to":"sup:bpi:9","properties":{}}]}
+ {"op":"upsertObject","type":"Invoice","id":"inv.bpi.1","properties":{"amountEur":10.5}},
+ {"op":"upsertLink","linkType":"BilledBy","from":"inv.bpi.1","to":"sup.bpi.9","properties":{}}]}
 ```
 
 - `batchId` is required; it is also the idempotency key and the audit action id.
-  It must match `^[A-Za-z0-9][A-Za-z0-9._:@-]{0,199}$`. Object and link ids follow
-  the same rule.
+  It must match `^[A-Za-z0-9][A-Za-z0-9._@-]{0,199}$`. Object and link ids follow
+  the same rule. `:` and `#` are refused (`400 INVALID_ID`) because object ids become
+  OpenFGA object ids, which OpenFGA rejects when they contain either character. Use `.`
+  as the separator (`inv.fixture.000001`).
 - The tenant comes only from the token. A `tenantId` anywhere in the body is `400 TENANT_IN_BODY`.
 - Only declared, stored properties of schema types are accepted. Fields named
   `_*` or `id`, computed fields and link fields are `PROTECTED_FIELD`. A
