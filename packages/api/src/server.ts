@@ -959,7 +959,9 @@ async function main(): Promise<void> {
   }
 
   // The bulk upsert route parses its own body after authentication (rest/bulk-route.ts).
-  app.use(globalJsonBodyParser());
+  // Only while that route is mounted does the global parser skip its POST.
+  const bulkCfg = parseBulkConfig(process.env);
+  app.use(globalJsonBodyParser('1mb', { bulkRouteMounted: bulkCfg !== null }));
 
   // Pre-auth IP-based rate limiter: protects against unauthenticated floods
   // (auth+JWKS work is expensive; this gate runs before identity extraction)
@@ -1120,7 +1122,6 @@ async function main(): Promise<void> {
   );
 
   // ── Bulk upsert for connector loads. Mounted only when BULK_UPSERT_CLIENT_IDS is set. ──
-  const bulkCfg = parseBulkConfig(process.env);
   if (bulkCfg) {
     mountBulkUpsertRoute(
       app,

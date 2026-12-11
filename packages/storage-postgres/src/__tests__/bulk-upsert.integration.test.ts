@@ -20,7 +20,7 @@ import type {
   RequestContext,
 } from '@openfoundry/spi';
 import { PostgresStorageProvider } from '../postgres-storage-provider.js';
-import { mapStatementError } from '../bulk/bulk-upsert.js';
+import { mapBatchContention, mapStatementError } from '../bulk/bulk-upsert.js';
 import { PgTransaction } from '../transactions/pg-transaction.js';
 
 const PG_TEST_URL = process.env['PG_TEST_URL'];
@@ -538,6 +538,29 @@ describe('statement error mapping (bulk upsert)', () => {
   it('passes an error that is not a Postgres error through unchanged', () => {
     const plain = new Error('boom');
     expect(mapStatementError(plain, 'object')).toBe(plain);
+  });
+
+  // A deadlock or serialization failure that survives the reruns (pg-transaction.ts) is a batch that
+  // ran out of time: retryable, and not an internal error.
+  it.each(['40P01', '40001'])(
+    'maps a contention failure that survived the reruns (SQLSTATE %s) to a retryable BATCH_TIMEOUT',
+    (code) => {
+      const m = mapBatchContention({ code, message: 'deadlock on key 555-0100' }) as {
+        code: string;
+        category: string;
+        message: string;
+        retryable: boolean;
+      };
+      expect(m).toMatchObject({ code: 'BATCH_TIMEOUT', category: 'timeout', retryable: true });
+      expect(m.message).not.toContain('555-0100');
+    },
+  );
+
+  it('passes other errors through the contention mapping unchanged', () => {
+    const plain = { code: '23505', message: 'duplicate' };
+    expect(mapBatchContention(plain)).toBe(plain);
+    const noCode = new Error('boom');
+    expect(mapBatchContention(noCode)).toBe(noCode);
   });
 });
 

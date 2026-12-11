@@ -42,7 +42,7 @@ import type { BulkUpsertOperation } from '@openfoundry/spi';
 
 // ─── Module imports ───
 import { createLogger } from '@openfoundry/observability';
-import { bulkUpsert } from './bulk/bulk-upsert.js';
+import { bulkUpsert, mapBatchContention } from './bulk/bulk-upsert.js';
 import { generateDDL } from './schema/index.js';
 import { pgIdent, snakeCase, pgIndexMethod, physicalName, assertDistinctPhysicalNames } from './schema/type-mapping.js';
 import { planColumns, reconcileColumns } from './schema/ddl-reconcile.js';
@@ -567,7 +567,9 @@ export class PostgresStorageProvider implements StorageProvider {
       const declared: OntologySchema = this._guardSchema() ?? { version: 0, objectTypes: [], linkTypes: [] };
       return withTransaction(this._pool, undefined, (q) =>
         bulkUpsert(q, ctx, declared, request.operations as BulkUpsertOperation[], this._dataSchema, request.compareProperty),
-      );
+      ).catch((err: unknown) => {
+        throw mapBatchContention(err);
+      });
     }
 
     // Idempotency check — scoped by tenant to prevent cross-tenant cache hits

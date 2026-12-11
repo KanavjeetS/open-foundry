@@ -206,12 +206,19 @@ export function isBulkUpsertPath(req: { url?: string; path?: string }): boolean 
 }
 
 /**
- * The application's JSON body parser, which skips the bulk route: that route
- * parses its own body after authentication, with its own limit.
+ * The application's JSON body parser. While the bulk route is mounted
+ * (`bulkRouteMounted`), it skips a POST to the bulk path: that route parses its
+ * own body after authentication, with its own limit. Any other request on that
+ * path, and every request when the route is not mounted, is parsed here.
  */
-export function globalJsonBodyParser(limit: string = '1mb'): RequestHandler {
+export function globalJsonBodyParser(
+  limit: string = '1mb',
+  options: { bulkRouteMounted?: boolean } = {},
+): RequestHandler {
   const parse = express.json({ limit });
-  return (req, res, next) => (isBulkUpsertPath(req) ? next() : parse(req, res, next));
+  const skipBulk = options.bulkRouteMounted === true;
+  return (req, res, next) =>
+    skipBulk && req.method === 'POST' && isBulkUpsertPath(req) ? next() : parse(req, res, next);
 }
 
 // ─── Validation ───

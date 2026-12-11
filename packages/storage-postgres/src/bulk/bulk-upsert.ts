@@ -65,6 +65,19 @@ export function batchTimeout(): OpenFoundryError {
   });
 }
 
+/** SQLSTATEs of a deadlock and of a serialization failure: rerunnable, but a batch that keeps losing is out of time. */
+const CONTENTION_CODES: ReadonlySet<string> = new Set(['40P01', '40001']);
+
+/**
+ * Applied to a whole batch once its transaction's reruns are used up (see
+ * withTransaction). A contention failure that is still there is a batch that
+ * could not finish: BATCH_TIMEOUT, retryable. Other errors pass through unchanged.
+ */
+export function mapBatchContention(err: unknown): unknown {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && CONTENTION_CODES.has(code) ? batchTimeout() : err;
+}
+
 /**
  * A Postgres error, mapped to the batch's code. The database message is never
  * kept: it can echo a value or a key. Errors that are not Postgres errors pass through.

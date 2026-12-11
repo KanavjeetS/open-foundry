@@ -8,7 +8,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import express from 'express';
-import type { Express } from 'express';
+import type { Express, Request, Response } from 'express';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { parseOdl } from '@openfoundry/odl';
@@ -26,6 +26,7 @@ import type { AuthenticatedUser } from '@openfoundry/security';
 import { toOntologySchema } from '../schema-loader.js';
 import type { RateLimiter } from '../governance/index.js';
 import {
+  BULK_UPSERT_PATH,
   DeniedAuditThrottle,
   globalJsonBodyParser,
   isBulkUpsertPath,
@@ -180,7 +181,8 @@ async function startHarness(opts: HarnessOptions = {}): Promise<Harness> {
   const tupleWriteSpy = vi.spyOn(authorizationService, 'writeRelationships');
 
   const app: Express = express();
-  app.use(globalJsonBodyParser());
+  // As in server.ts: the global parser skips the bulk path, because the route is mounted.
+  app.use(globalJsonBodyParser('1mb', { bulkRouteMounted: true }));
   mountBulkUpsertRoute(
     app,
     {
@@ -1268,6 +1270,93 @@ describe('POST /api/v1/bulk/upsert: stage C review fixes', () => {
     const r = await post(h, undefined, { raw, path: '/API/V1/BULK/UPSERT/' });
     expect(r.status).toBe(413);
     expect(r.body.error.code).toBe('BATCH_TOO_LARGE');
+  });
+
+  // M4: the global parser skips only a POST to the bulk path, and only while the route is mounted
+
+  /** A bare app with the given setup, on a free port. */
+  async function serveBare(setup: (app: Express) => void): Promise<{ url: string; close: () => Promise<void> }> {
+    const app = express();
+    setup(app);
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const port = (server.address() as AddressInfo).port;
+    return {
+      url: `http://127.0.0.1:${port}`,
+      close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    };
+  }
+
+  const echoBody = (req: Request, res: Response): void => {
+    res.json({ body: req.body === undefined ? null : req.body });
+  };
+
+  it('M4a parses the body of a PUT to the bulk path when the route is mounted (only POST is skipped)', async () => {
+    const bare = await serveBare((app) => {
+      app.use(globalJsonBodyParser('1mb', { bulkRouteMounted: true }));
+      app.put(BULK_UPSERT_PATH, echoBody);
+    });
+    try {
+      const res = await fetch(`${bare.url}${BULK_UPSERT_PATH}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: '{"a":1}',
+      });
+      expect(await res.json()).toEqual({ body: { a: 1 } });
+    } finally {
+      await bare.close();
+    }
+  });
+
+  it('M4b parses the body of a POST to the bulk path when the route is not mounted', async () => {
+    const bare = await serveBare((app) => {
+      app.use(globalJsonBodyParser());
+      app.post(BULK_UPSERT_PATH, echoBody);
+    });
+    try {
+      const res = await fetch(`${bare.url}${BULK_UPSERT_PATH}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{"a":1}',
+      });
+      expect(await res.json()).toEqual({ body: { a: 1 } });
+    } finally {
+      await bare.close();
+    }
+  });
+
+  it('M4c leaves the body of a POST to the bulk path to the route when it is mounted', async () => {
+    const bare = await serveBare((app) => {
+      app.use(globalJsonBodyParser('1mb', { bulkRouteMounted: true }));
+      app.post(BULK_UPSERT_PATH, echoBody);
+    });
+    try {
+      const res = await fetch(`${bare.url}${BULK_UPSERT_PATH}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{"a":1}',
+      });
+      expect(await res.json()).toEqual({ body: null });
+    } finally {
+      await bare.close();
+    }
+  });
+
+  it('M4d parses the body of a POST to another path when the route is mounted', async () => {
+    const bare = await serveBare((app) => {
+      app.use(globalJsonBodyParser('1mb', { bulkRouteMounted: true }));
+      app.post('/api/v1/other', echoBody);
+    });
+    try {
+      const res = await fetch(`${bare.url}/api/v1/other`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{"a":1}',
+      });
+      expect(await res.json()).toEqual({ body: { a: 1 } });
+    } finally {
+      await bare.close();
+    }
   });
 });
 
