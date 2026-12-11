@@ -182,10 +182,12 @@ A tuple is minted for each link this batch **created**, or **revived** (a soft-d
 link sent again), when its type is both in the OpenFGA link map and in
 `BULK_UPSERT_TUPLE_LINK_TYPES`. The tuple is `(toType:toId, relation, fromType:fromId)`,
 written after the commit in chunks of 100. Updated and unchanged links write nothing.
-A tuple whose subject is the OpenFGA `user` type is never minted. Writes ignore
-duplicates (OpenFGA `on_duplicate: ignore`), so a tuple that already exists counts as
-minted and a replayed batch is harmless. Tuple writes are best effort: a failed chunk is
-counted in `tuples.failed`, and the batch still returns `200`. When OpenFGA is not
+A tuple whose subject is the OpenFGA `user` type is never minted. Each write asks OpenFGA
+to ignore duplicates (`on_duplicate: ignore`), but the pinned OpenFGA 1.8.2 server does not
+honour that, so a chunk that contains one existing tuple is rejected whole. A rejected chunk
+is therefore written again one tuple at a time: a tuple that already exists counts as
+minted, so a replayed batch is harmless. Tuple writes are best effort: a tuple that still
+cannot be written is counted in `tuples.failed`, and the batch still returns `200`. When OpenFGA is not
 configured (including development), or `BULK_UPSERT_TUPLE_LINK_TYPES` is unset, nothing
 is written. Tuples are minted only for a single bulk tenant (see Configuration).
 

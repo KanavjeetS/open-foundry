@@ -55,6 +55,39 @@ function logUndefinedRelation(relation: string, target: string, error: unknown):
   );
 }
 
+/** The SDK's structured error code (or the raw response's), when there is one. */
+function errorCode(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  const e = error as { apiErrorCode?: unknown; responseData?: { code?: unknown } };
+  const code = e.apiErrorCode ?? e.responseData?.code;
+  return typeof code === "string" ? code : undefined;
+}
+
+/** The error's class name, for logs. Never the message, which can echo a tuple. */
+function errorName(error: unknown): string {
+  return error instanceof Error ? error.name : "unknown";
+}
+
+/**
+ * True when OpenFGA refused a single tuple because it is already there. A server
+ * that ignores `on_duplicate` answers `write_failed_due_to_invalid_input` with an
+ * "already exist" message; a request naming one tuple twice answers
+ * `cannot_allow_duplicate_tuples_in_one_request`. Both mean the tuple is present.
+ */
+function isTupleAlreadyExistsError(error: unknown): boolean {
+  const code = errorCode(error);
+  if (code === "cannot_allow_duplicate_tuples_in_one_request") return true;
+  if (code !== "write_failed_due_to_invalid_input") return false;
+  const e = (typeof error === "object" && error !== null ? error : {}) as {
+    apiErrorMessage?: unknown;
+    responseData?: { message?: unknown };
+    message?: unknown;
+  };
+  return [e.apiErrorMessage, e.responseData?.message, e.message].some(
+    (m) => typeof m === "string" && m.includes("already exist"),
+  );
+}
+
 const tracer = getTracer("security", "authz");
 
 /**
@@ -216,16 +249,18 @@ export class AuthorizationService {
   /**
    * Write many relationship tuples, in chunks of 100.
    *
-   * Duplicates are ignored by OpenFGA (`on_duplicate: ignore`), so a tuple that
-   * already exists counts as minted: the tuple is there, which is what the caller
-   * wants (a revived link re-mints the tuple its earlier link wrote).
+   * The write asks OpenFGA to ignore duplicates (`on_duplicate: ignore`). A server
+   * that does not honour that (OpenFGA 1.8.x) rejects the whole chunk when one of
+   * its tuples already exists, so a rejected chunk is written again one tuple at
+   * a time. A tuple that already exists counts as minted: it is there, which is
+   * what the caller wants (a revived link re-mints the tuple its earlier link wrote).
    *
-   * Best effort: a chunk the client rejects is counted as failed and the
-   * remaining chunks are still written. This method does not throw on a
-   * failed chunk; the caller reports the counts. Only the error name is
-   * logged, never the tuples, since the client's error text can echo them.
+   * Best effort and never throws: a tuple that still cannot be written is counted
+   * as failed, and the other chunks and tuples are still written. Only error
+   * names and codes are logged, never the tuples, since the client's error text
+   * can echo them.
    *
-   * @returns how many tuples were written (`minted`) and how many were not (`failed`)
+   * @returns how many tuples are in OpenFGA (`minted`) and how many are not (`failed`)
    */
   async writeRelationships(
     tuples: RelationshipTuple[],
@@ -243,15 +278,36 @@ export class AuthorizationService {
           await this.client.writeTuples(chunk, { onDuplicate: "ignore" });
           minted += chunk.length;
         } catch (error: unknown) {
-          failed += chunk.length;
           authzLogger.warn(
-            { err: error instanceof Error ? error.name : "unknown", chunkSize: chunk.length },
-            "Relationship tuple chunk was not written",
+            { err: errorName(error), chunkSize: chunk.length },
+            "Relationship tuple chunk was rejected; writing its tuples one at a time",
           );
+          for (const tuple of chunk) {
+            if (await this.writeOneRelationship(tuple)) minted += 1;
+            else failed += 1;
+          }
         }
       }
       return { minted, failed };
     });
+  }
+
+  /**
+   * Writes one tuple for writeRelationships. True when the tuple is in OpenFGA
+   * afterwards: written now, or already there. Never throws.
+   */
+  private async writeOneRelationship(tuple: RelationshipTuple): Promise<boolean> {
+    try {
+      await this.client.writeTuples([tuple], { onDuplicate: "ignore" });
+      return true;
+    } catch (error: unknown) {
+      if (isTupleAlreadyExistsError(error)) return true;
+      authzLogger.warn(
+        { err: errorName(error), code: errorCode(error) },
+        "Relationship tuple was not written",
+      );
+      return false;
+    }
   }
 
   /**

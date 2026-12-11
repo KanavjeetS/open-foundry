@@ -575,14 +575,132 @@ describe("AuthorizationService", () => {
       expect(result).toEqual({ minted: 0, failed: 0 });
     });
 
-    it("counts a failing chunk as failed without throwing, and still writes the other chunks", async () => {
+    it("retries a failed chunk one tuple at a time, so a transient chunk failure loses nothing", async () => {
       const { client, batches } = recordingClient(2);
       const service = new AuthorizationService(client, []);
 
       const result = await service.writeRelationships(tuples(250));
 
-      expect(batches).toHaveLength(3);
-      expect(result).toEqual({ minted: 150, failed: 100 });
+      // The second chunk of 100 fails, so its tuples are written one by one before the 50-chunk.
+      expect(batches.map((b) => b.length)).toEqual([100, 100, ...Array(100).fill(1), 50]);
+      expect(result).toEqual({ minted: 250, failed: 0 });
+    });
+
+    it("counts a tuple as failed when its own write also fails, and still writes everything else", async () => {
+      const batches: Array<Array<{ user: string; relation: string; object: string }>> = [];
+      const client: OpenFgaClientInterface = {
+        async check() { return { allowed: false }; },
+        async listObjects() { return { objects: [] }; },
+        async writeTuples(tuples) {
+          batches.push(tuples.map((t) => ({ ...t })));
+          // The tuple for patient:p5 is refused whether it is sent alone or in a chunk.
+          if (tuples.some((t) => t.object === "patient:p5")) throw new Error("fga refused");
+          return {};
+        },
+        async deleteTuples() { return {}; },
+      };
+      const service = new AuthorizationService(client, []);
+
+      const result = await service.writeRelationships(tuples(250));
+
+      expect(result).toEqual({ minted: 249, failed: 1 });
+      expect(batches.filter((b) => b.length === 1).map((b) => b[0]!.object)).toContain("patient:p5");
+    });
+
+    it("counts a rejection that is not an Error as failed, without throwing", async () => {
+      const client: OpenFgaClientInterface = {
+        async check() { return { allowed: false }; },
+        async listObjects() { return { objects: [] }; },
+        async writeTuples() {
+          throw "boom";
+        },
+        async deleteTuples() { return {}; },
+      };
+      const service = new AuthorizationService(client, []);
+
+      await expect(service.writeRelationships(tuples(3))).resolves.toEqual({ minted: 0, failed: 3 });
+    });
+
+    /** An OpenFGA 1.8.x style client: it ignores `on_duplicate`, so a tuple that exists makes its whole request fail. */
+    function strictOpenFgaClient(existing: string[], invalid: string[]) {
+      const present = new Set(existing);
+      const batches: number[] = [];
+      const client: OpenFgaClientInterface = {
+        async check() { return { allowed: false }; },
+        async listObjects() { return { objects: [] }; },
+        async writeTuples(tuples) {
+          batches.push(tuples.length);
+          // A request is atomic: one bad or existing tuple fails all of it.
+          for (const t of tuples) {
+            const key = `${t.user}|${t.relation}|${t.object}`;
+            if (invalid.includes(t.object)) {
+              throw Object.assign(new Error("invalid tuple"), {
+                apiErrorCode: "invalid_tuple",
+                apiErrorMessage: "invalid tuple",
+              });
+            }
+            if (present.has(key)) {
+              throw Object.assign(new Error("FGA API Validation Error"), {
+                apiErrorCode: "write_failed_due_to_invalid_input",
+                apiErrorMessage: "cannot write a tuple which already exists: user: 'ward:w0'",
+              });
+            }
+          }
+          for (const t of tuples) present.add(`${t.user}|${t.relation}|${t.object}`);
+          return {};
+        },
+        async deleteTuples() { return {}; },
+      };
+      return { client, batches };
+    }
+
+    it("on a failed chunk, counts a tuple that already exists as minted and a refused tuple as failed", async () => {
+      // Tuples 0 and 2 are new, 1 already exists, 3 is refused by OpenFGA.
+      const { client, batches } = strictOpenFgaClient(["ward:w1|org|patient:p1"], ["patient:p3"]);
+      const service = new AuthorizationService(client, []);
+
+      const result = await service.writeRelationships(tuples(4));
+
+      expect(batches).toEqual([4, 1, 1, 1, 1]);
+      expect(result).toEqual({ minted: 3, failed: 1 });
+    });
+
+    it("counts a tuple as minted when OpenFGA reports a duplicate-in-request error for it alone", async () => {
+      const client: OpenFgaClientInterface = {
+        async check() { return { allowed: false }; },
+        async listObjects() { return { objects: [] }; },
+        async writeTuples() {
+          throw Object.assign(new Error("duplicate"), {
+            apiErrorCode: "cannot_allow_duplicate_tuples_in_one_request",
+          });
+        },
+        async deleteTuples() { return {}; },
+      };
+      const service = new AuthorizationService(client, []);
+
+      const result = await service.writeRelationships(tuples(2));
+
+      expect(result).toEqual({ minted: 2, failed: 0 });
+    });
+
+    it("does not count an invalid-input error as minted unless its message says the tuple exists", async () => {
+      const client: OpenFgaClientInterface = {
+        async check() { return { allowed: false }; },
+        async listObjects() { return { objects: [] }; },
+        async writeTuples(tuples) {
+          if (tuples.length > 1) throw new Error("chunk rejected");
+          throw Object.assign(new Error("FGA API Validation Error"), {
+            apiErrorCode: "write_failed_due_to_invalid_input",
+            apiErrorMessage: "object id too long",
+          });
+        },
+        async deleteTuples() { return {}; },
+      };
+      const service = new AuthorizationService(client, []);
+
+      const result = await service.writeRelationships(tuples(2));
+
+      expect(result).toEqual({ minted: 0, failed: 2 });
     });
 
     it("asks OpenFGA to ignore duplicate tuples, so a tuple that already exists counts as minted", async () => {
