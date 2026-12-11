@@ -6,12 +6,17 @@
  * `INSERT ... ON CONFLICT DO UPDATE ... WHERE <changed>`) and writes history
  * for the rows it changed. Per link type: the endpoints are locked and checked,
  * the caller keys are checked against existing links, then one upsert runs.
- * Rows are sorted by key in SQL so rows are locked in the same order by every
- * batch. Property values travel only as JSON parameters; identifiers come from
- * the declared schema alone.
+ * The INSERT ... SELECT orders its rows by key, so every batch takes row locks
+ * in the same order. Property values travel only as JSON parameters;
+ * identifiers come from the declared schema alone.
+ *
+ * Time bounds, set for this transaction only: a statement timeout, a lock
+ * timeout, and a transaction timeout. A timeout is refused as a retryable
+ * BATCH_TIMEOUT, and nothing is written.
  *
  * The rules and codes are those of the memory provider (see its bulk upsert
- * tests); the conformance suite holds both to them.
+ * tests); the conformance suite holds both to them. Messages name the type and
+ * the operation index, never a key or a value.
  */
 
 import { createHash } from 'node:crypto';
@@ -26,7 +31,7 @@ import type {
   OntologySchema,
   RequestContext,
 } from '@openfoundry/spi';
-import { assertUpsertOperationShape, bulkOperationError } from '@openfoundry/spi';
+import { OpenFoundryError, assertUpsertOperationShape, bulkOperationError } from '@openfoundry/spi';
 import { pgIdent, pgType, snakeCase } from '../schema/type-mapping.js';
 import { tableName, historyTableName } from '../objects/object-crud.js';
 
@@ -42,10 +47,35 @@ function deriveLinkKey(linkType: string, fromId: string, toId: string): string {
 
 const SYSTEM_COLUMNS = ['"_tenant_id"', '"_id"', '"_type"', '"_version"', '"_created_at"', '"_updated_at"', '"_deleted_at"'];
 
-/** Statement-level Postgres errors, mapped to the batch's codes without the message (it can echo a value). */
-function mapStatementError(err: unknown, kind: 'object' | 'link'): unknown {
+/** Time bounds of one batch: statement, lock, and whole transaction. */
+// set_config(name, value, true) is SET LOCAL; one statement sets all three.
+const BATCH_TIME_BOUNDS = `SELECT set_config('statement_timeout', '30s', true), set_config('lock_timeout', '5s', true), set_config('transaction_timeout', '60s', true)`;
+
+/** SQLSTATEs of a lock wait, a statement timeout and a transaction timeout. */
+const TIMEOUT_CODES: ReadonlySet<string> = new Set(['55P03', '57014', '25P05']);
+
+/** A batch that ran out of time: retryable, and nothing was written. Carries no database text. */
+export function batchTimeout(): OpenFoundryError {
+  return new OpenFoundryError({
+    code: 'BATCH_TIMEOUT',
+    category: 'timeout',
+    message: 'The batch did not finish in time and nothing was written. Retry the batch.',
+    retryable: true,
+    details: { operationIndex: -1, code: 'BATCH_TIMEOUT' },
+  });
+}
+
+/**
+ * A Postgres error, mapped to the batch's code. The database message is never
+ * kept: it can echo a value or a key. Errors that are not Postgres errors pass through.
+ */
+export function mapStatementError(err: unknown, kind: 'object' | 'link'): unknown {
   const code = (err as { code?: unknown } | null)?.code;
   if (typeof code !== 'string') return err;
+  if (TIMEOUT_CODES.has(code)) return batchTimeout();
+  if (code === '23502') {
+    return bulkOperationError(-1, 'VALIDATION_ERROR', 'validation', 'A required property has no value');
+  }
   if (code.startsWith('22')) {
     return bulkOperationError(-1, 'VALIDATION_ERROR', 'validation', 'A value does not match its property type');
   }
@@ -71,21 +101,19 @@ interface PropColumn {
   pgType: string;
 }
 
+/**
+ * The columns of the named properties. Two properties never share a column:
+ * Postgres refuses a table with two columns of one name, so applySchema fails
+ * for such a schema and no batch runs against it.
+ */
 function propColumns(names: string[], schema: OntologySchema, kind: 'object' | 'link', type: string): PropColumn[] {
   const list: Array<{ name: string; type: string }> =
     kind === 'object'
       ? (schema.objectTypes.find((t: ObjectTypeDefinition) => t.name === type)?.properties ?? [])
       : (schema.linkTypes.find((t: LinkTypeDefinition) => t.name === type)?.properties ?? []);
-  const cols = new Map<string, string>();
   return names.map((name) => {
     const prop = list.find((p) => p.name === name)!;
-    const col = pgIdent(snakeCase(name));
-    const owner = cols.get(col);
-    if (owner !== undefined) {
-      throw bulkOperationError(-1, 'VALIDATION_ERROR', 'validation', `${type} properties ${owner} and ${name} are stored in one column`);
-    }
-    cols.set(col, name);
-    return { name, col, pgType: pgType(prop.type) };
+    return { name, col: pgIdent(snakeCase(name)), pgType: pgType(prop.type) };
   });
 }
 
@@ -198,6 +226,27 @@ export async function bulkUpsert(
           throw bulkOperationError(index, 'UNKNOWN_PROPERTY', 'validation', `Object type ${op.objectType} has no property ${name}`);
         }
       }
+      // A required property is always sent; with compareProperty, every object carries it.
+      const absent = (name: string): boolean =>
+        op.properties[name] === undefined || op.properties[name] === null;
+      for (const p of def.properties) {
+        if (p.required && absent(p.name)) {
+          throw bulkOperationError(
+            index,
+            'VALIDATION_ERROR',
+            'validation',
+            `Object type ${op.objectType} requires property ${p.name}`,
+          );
+        }
+      }
+      if (compareProperty !== undefined && absent(compareProperty)) {
+        throw bulkOperationError(
+          index,
+          'VALIDATION_ERROR',
+          'validation',
+          `Every object in an upsert batch must carry ${compareProperty}`,
+        );
+      }
       const key = `o|${op.objectType}:${op.id}`;
       if (seen.has(key)) {
         throw bulkOperationError(index, 'VALIDATION_ERROR', 'validation', `Operation ${index} repeats a key already in this batch`);
@@ -231,15 +280,15 @@ export async function bulkUpsert(
     }
   });
 
-  // Statement timeout for this batch only.
-  await q.query(`SET LOCAL statement_timeout = '30s'`);
+  // Time bounds for this batch only (see the file comment).
+  await q.query(BATCH_TIME_BOUNDS);
   const now = new Date().toISOString();
   const objectCounts: BulkUpsertCounts = { created: 0, updated: 0, unchanged: 0 };
   const linkCounts: BulkUpsertCounts = { created: 0, updated: 0, unchanged: 0 };
   const createdByIndex = new Map<number, BulkCreatedLink>();
   const createdLinks: BulkCreatedLink[] = [];
 
-  // Objects first, by type. Rows are sent in key order.
+  // Objects first, by type. The SQL orders each group's rows by key, so locks are taken in key order.
   for (const type of [...objectGroups.keys()].sort()) {
     const group = objectGroups.get(type)!;
     const counts = await upsertObjectGroup(q, ctx, type, group, objectNames.get(type)!, schema, dataSchema, compareProperty, now);
@@ -278,19 +327,22 @@ export async function bulkUpsert(
       });
     }
 
-    // 2. A caller key already used by a link with other endpoints is refused.
+    // 2. A caller key already used by a link with other endpoints is refused. A
+    // link found soft-deleted is being revived: its key is noted, for the tuples.
     const byKey = new Map(group.map((l) => [l.key, l]));
     const existing = await run(
       q,
-      `SELECT "_id", "_from_id", "_to_id" FROM ${linkTable} WHERE "_tenant_id" = $1 AND "_id" = ANY($2::text[])`,
+      `SELECT "_id", "_from_id", "_to_id", "_deleted_at" FROM ${linkTable} WHERE "_tenant_id" = $1 AND "_id" = ANY($2::text[])`,
       [ctx.tenantId, [...byKey.keys()]],
       'link',
     );
-    for (const row of existing.rows as Array<{ _id: string; _from_id: string; _to_id: string }>) {
+    const revivedKeys = new Set<string>();
+    for (const row of existing.rows as Array<{ _id: string; _from_id: string; _to_id: string; _deleted_at: unknown }>) {
       const op = byKey.get(row._id)!;
       if (row._from_id !== op.fromId || row._to_id !== op.toId) {
-        throw bulkOperationError(op.index, 'LINK_KEY_CONFLICT', 'conflict', `Link ${linkType} ${op.key} already joins other objects`);
+        throw bulkOperationError(op.index, 'LINK_KEY_CONFLICT', 'conflict', `Operation ${op.index}: ${linkType} key already joins other objects`);
       }
+      if (row._deleted_at !== null && row._deleted_at !== undefined) revivedKeys.add(row._id);
     }
 
     // 3. Upsert, rows in key order.
@@ -357,11 +409,14 @@ export async function bulkUpsert(
     );
     if (clash.rows.length > 0) {
       const id = (clash.rows[0] as { _id: string })._id;
-      throw bulkOperationError(byKey.get(id)!.index, 'LINK_KEY_CONFLICT', 'conflict', `Link ${linkType} ${id} already joins other objects`);
+      throw bulkOperationError(byKey.get(id)!.index, 'LINK_KEY_CONFLICT', 'conflict', `Operation ${byKey.get(id)!.index}: ${linkType} key already joins other objects`);
     }
 
+    // Created and revived links both mint their tuple; a revived link is counted updated.
     for (const l of group) {
-      if (createdKeys.has(l.key)) createdByIndex.set(l.index, { linkType, linkId: l.key, fromId: l.fromId, toId: l.toId });
+      if (createdKeys.has(l.key) || revivedKeys.has(l.key)) {
+        createdByIndex.set(l.index, { linkType, linkId: l.key, fromId: l.fromId, toId: l.toId });
+      }
     }
   }
 

@@ -81,7 +81,7 @@ export interface OpenFgaClientInterface {
     user: string;
     relation: string;
     object: string;
-  }>): Promise<unknown>;
+  }>, options?: { onDuplicate?: "ignore" }): Promise<unknown>;
 
   deleteTuples(tuples: Array<{
     user: string;
@@ -216,6 +216,10 @@ export class AuthorizationService {
   /**
    * Write many relationship tuples, in chunks of 100.
    *
+   * Duplicates are ignored by OpenFGA (`on_duplicate: ignore`), so a tuple that
+   * already exists counts as minted: the tuple is there, which is what the caller
+   * wants (a revived link re-mints the tuple its earlier link wrote).
+   *
    * Best effort: a chunk the client rejects is counted as failed and the
    * remaining chunks are still written. This method does not throw on a
    * failed chunk; the caller reports the counts. Only the error name is
@@ -236,7 +240,7 @@ export class AuthorizationService {
           object: t.object,
         }));
         try {
-          await this.client.writeTuples(chunk);
+          await this.client.writeTuples(chunk, { onDuplicate: "ignore" });
           minted += chunk.length;
         } catch (error: unknown) {
           failed += chunk.length;

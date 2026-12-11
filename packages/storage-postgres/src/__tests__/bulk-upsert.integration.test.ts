@@ -12,7 +12,7 @@
  * The 10k-row benchmark (P5) runs only with BULK_BENCH=1.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type {
   BulkMutationRequest,
   BulkOperation,
@@ -20,6 +20,8 @@ import type {
   RequestContext,
 } from '@openfoundry/spi';
 import { PostgresStorageProvider } from '../postgres-storage-provider.js';
+import { mapStatementError } from '../bulk/bulk-upsert.js';
+import { PgTransaction } from '../transactions/pg-transaction.js';
 
 const PG_TEST_URL = process.env['PG_TEST_URL'];
 const describeWithPg = PG_TEST_URL ? describe : describe.skip;
@@ -505,4 +507,221 @@ describeWithPg('bulk upsert (PostgreSQL integration)', () => {
     );
     expect(billed.rows).toEqual([{ id: 'billed-1' }]);
   });
+});
+
+// ─── Stage C review fixes (PostgreSQL) ───
+
+describe('statement error mapping (bulk upsert)', () => {
+  const mapped = (code: string, message = 'pg detail with a value 555-0100') =>
+    mapStatementError({ code, message }, 'object') as {
+      code: string;
+      category: string;
+      message: string;
+      retryable: boolean;
+    };
+
+  it('maps a NOT NULL violation (23502) to VALIDATION_ERROR without the database text', () => {
+    const m = mapped('23502', 'null value in column "name" violates not-null constraint');
+    expect(m).toMatchObject({ code: 'VALIDATION_ERROR', category: 'validation' });
+    expect(m.message).not.toContain('null value');
+  });
+
+  it.each(['55P03', '57014', '25P05'])(
+    'maps SQLSTATE %s (lock or statement or transaction timeout) to a retryable BATCH_TIMEOUT',
+    (code) => {
+      const m = mapped(code);
+      expect(m).toMatchObject({ code: 'BATCH_TIMEOUT', category: 'timeout', retryable: true });
+      expect(m.message).not.toContain('555-0100');
+    },
+  );
+
+  it('passes an error that is not a Postgres error through unchanged', () => {
+    const plain = new Error('boom');
+    expect(mapStatementError(plain, 'object')).toBe(plain);
+  });
+});
+
+describeWithPg('bulk upsert: stage C fixes (PostgreSQL integration)', () => {
+  let provider: PostgresStorageProvider;
+  let dataSchema: string;
+  let seq = 0;
+  let batchSeq = 0;
+
+  const obj = (
+    id: string,
+    properties: Record<string, unknown>,
+    objectType = 'Invoice',
+  ): BulkOperation => ({ type: 'upsertObject', objectType, id, properties });
+  const link = (
+    linkType: string,
+    fromId: string,
+    toId: string,
+    extra: { id?: string; properties?: Record<string, unknown> } = {},
+  ): BulkOperation => ({ type: 'upsertLink', linkType, fromId, toId, ...extra });
+  const batch = (
+    operations: BulkOperation[],
+    extra: Partial<BulkMutationRequest> = {},
+  ): BulkMutationRequest => ({
+    idempotencyKey: `pg-upsert-c-${++batchSeq}`,
+    atomic: true,
+    operations,
+    ...extra,
+  });
+  const countRows = async (table: string): Promise<number> => {
+    const r = await provider.pool.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM "${dataSchema}"."${table}" WHERE "_tenant_id" = $1`,
+      [tenantA.tenantId],
+    );
+    return r.rows[0]!.n;
+  };
+
+  beforeEach(async () => {
+    dataSchema = `bulk_upsert_c_${process.pid}_${++seq}`;
+    const u = parseUrl(PG_TEST_URL!);
+    provider = new PostgresStorageProvider({ ...u, maxPoolSize: 4, dataSchema });
+    await provider.pool.query(`CREATE SCHEMA "${dataSchema}"`);
+    await provider.applySchema(tenantA, schema);
+  });
+
+  afterEach(async () => {
+    try {
+      await provider.pool.query(`DROP SCHEMA IF EXISTS "${dataSchema}" CASCADE`);
+    } finally {
+      await provider.close();
+    }
+  });
+
+  it('S-a refuses an upsert that omits a required property, with VALIDATION_ERROR and nothing written', async () => {
+    await expect(
+      provider.bulkMutate(tenantA, batch([obj('sup:r:1', {}, 'Supplier')])),
+    ).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+    });
+    expect(await countRows('supplier')).toBe(0);
+  });
+
+  it('S-b with compareProperty set, every object must carry it (VALIDATION_ERROR)', async () => {
+    await expect(
+      provider.bulkMutate(
+        tenantA,
+        batch(
+          [obj('inv:cp:1', { amountEur: 1, ontHash: 'h1' }), obj('inv:cp:2', { amountEur: 2 })],
+          { compareProperty: 'ontHash' },
+        ),
+      ),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+    expect(await countRows('invoice')).toBe(0);
+  });
+
+  it('S-c two MANY_TO_ONE links from one source in one batch: CARDINALITY_VIOLATION, nothing written', async () => {
+    await expect(
+      provider.bulkMutate(
+        tenantA,
+        batch([
+          obj('inv:c:1', {}),
+          obj('sup:c:1', { name: 'A' }, 'Supplier'),
+          obj('sup:c:2', { name: 'B' }, 'Supplier'),
+          link('BilledBy', 'inv:c:1', 'sup:c:1', { id: 'bb-c-1' }),
+          link('BilledBy', 'inv:c:1', 'sup:c:2', { id: 'bb-c-2' }),
+        ]),
+      ),
+    ).rejects.toMatchObject({ code: 'CARDINALITY_VIOLATION' });
+    expect(await countRows('invoice')).toBe(0);
+    expect(await countRows('billed_by')).toBe(0);
+  });
+
+  it('S-d a soft-deleted link upserted again is revived: counted updated, reported as created', async () => {
+    await provider.bulkMutate(
+      tenantA,
+      batch([
+        obj('inv:rv:1', {}),
+        obj('sup:rv:1', { name: 'A' }, 'Supplier'),
+        link('BilledBy', 'inv:rv:1', 'sup:rv:1', { id: 'bb-rv' }),
+      ]),
+    );
+    await provider.deleteLink(tenantA, 'BilledBy', 'bb-rv');
+    const again = await provider.bulkMutate(
+      tenantA,
+      batch([link('BilledBy', 'inv:rv:1', 'sup:rv:1', { id: 'bb-rv' })]),
+    );
+    expect(again.upsert!.links).toEqual({ created: 0, updated: 1, unchanged: 0 });
+    expect(again.upsert!.createdLinks).toEqual([
+      { linkType: 'BilledBy', linkId: 'bb-rv', fromId: 'inv:rv:1', toId: 'sup:rv:1' },
+    ]);
+  });
+
+  it('S-e link counts with properties: unchanged on the same note, updated on a changed note', async () => {
+    await provider.bulkMutate(
+      tenantA,
+      batch([
+        obj('inv:lp:1', {}),
+        obj('sup:lp:1', { name: 'A' }, 'Supplier'),
+        link('BilledBy', 'inv:lp:1', 'sup:lp:1', { id: 'bb-lp', properties: { note: 'n1' } }),
+      ]),
+    );
+    const same = await provider.bulkMutate(
+      tenantA,
+      batch([
+        link('BilledBy', 'inv:lp:1', 'sup:lp:1', { id: 'bb-lp', properties: { note: 'n1' } }),
+      ]),
+    );
+    expect(same.upsert!.links).toEqual({ created: 0, updated: 0, unchanged: 1 });
+    const changed = await provider.bulkMutate(
+      tenantA,
+      batch([
+        link('BilledBy', 'inv:lp:1', 'sup:lp:1', { id: 'bb-lp', properties: { note: 'n2' } }),
+      ]),
+    );
+    expect(changed.upsert!.links).toEqual({ created: 0, updated: 1, unchanged: 0 });
+    expect(changed.upsert!.createdLinks).toEqual([]);
+  });
+
+  it('S-f a row locked by another transaction past lock_timeout is refused with a retryable BATCH_TIMEOUT', async () => {
+    await provider.bulkMutate(tenantA, batch([obj('inv:lk:1', { amountEur: 1 })]));
+    const holder = await provider.pool.connect();
+    try {
+      await holder.query('BEGIN');
+      await holder.query(
+        `SELECT 1 FROM "${dataSchema}"."invoice" WHERE "_tenant_id" = $1 AND "_id" = 'inv:lk:1' FOR UPDATE`,
+        [tenantA.tenantId],
+      );
+      const err = await provider
+        .bulkMutate(tenantA, batch([obj('inv:lk:1', { amountEur: 2 })]))
+        .catch((e: unknown) => e);
+      expect(err).toMatchObject({ code: 'BATCH_TIMEOUT', category: 'timeout', retryable: true });
+      expect(String((err as Error).message)).not.toContain('inv:lk:1');
+    } finally {
+      await holder.query('ROLLBACK');
+      holder.release();
+    }
+  }, 30_000);
+
+  it('S-g two concurrent batches with overlapping keys in opposite order both succeed, with no deadlock retry', async () => {
+    // Long enough that the two batches' row locks overlap; short batches finish first.
+    const N = 600;
+    const ids = Array.from({ length: N }, (_, i) => `inv:ord:${String(i).padStart(4, '0')}`);
+    const begin = vi.spyOn(PgTransaction, 'begin');
+    try {
+      for (let round = 0; round < 3; round++) {
+        begin.mockClear();
+        const forward = ids.map((id) => obj(id, { amountEur: round }));
+        const backward = [...ids].reverse().map((id) => obj(id, { amountEur: round + 0.5 }));
+        const [a, b] = await Promise.all([
+          provider.bulkMutate(tenantA, batch(forward)),
+          provider.bulkMutate(tenantA, batch(backward)),
+        ]);
+        expect(
+          a.upsert!.objects.created + a.upsert!.objects.updated + a.upsert!.objects.unchanged,
+        ).toBe(N);
+        expect(
+          b.upsert!.objects.created + b.upsert!.objects.updated + b.upsert!.objects.unchanged,
+        ).toBe(N);
+        // One transaction per batch: a deadlock victim would be rerun, adding a begin.
+        expect(begin).toHaveBeenCalledTimes(2);
+      }
+    } finally {
+      begin.mockRestore();
+    }
+    expect(await countRows('invoice')).toBe(N);
+  }, 60_000);
 });

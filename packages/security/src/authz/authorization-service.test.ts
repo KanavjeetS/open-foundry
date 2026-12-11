@@ -584,5 +584,34 @@ describe("AuthorizationService", () => {
       expect(batches).toHaveLength(3);
       expect(result).toEqual({ minted: 150, failed: 100 });
     });
+
+    it("asks OpenFGA to ignore duplicate tuples, so a tuple that already exists counts as minted", async () => {
+      const optionsSeen: unknown[] = [];
+      const existing = new Set<string>();
+      const client: OpenFgaClientInterface = {
+        async check() { return { allowed: false }; },
+        async listObjects() { return { objects: [] }; },
+        async writeTuples(tuples, options) {
+          optionsSeen.push(options);
+          for (const t of tuples) {
+            const key = `${t.user}|${t.relation}|${t.object}`;
+            // Without ignore, OpenFGA rejects a tuple that is already there.
+            if (existing.has(key) && options?.onDuplicate !== "ignore") {
+              throw new Error("cannot write a tuple which already exists");
+            }
+            existing.add(key);
+          }
+          return {};
+        },
+        async deleteTuples() { return {}; },
+      };
+      const service = new AuthorizationService(client, []);
+      await service.writeRelationships(tuples(2));
+
+      const again = await service.writeRelationships(tuples(2));
+
+      expect(optionsSeen).toEqual([{ onDuplicate: "ignore" }, { onDuplicate: "ignore" }]);
+      expect(again).toEqual({ minted: 2, failed: 0 });
+    });
   });
 });

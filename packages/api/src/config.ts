@@ -41,12 +41,18 @@ export function parsePostgresUrl(url: string): PostgresStorageConfig {
 
 export async function createFgaClient(apiUrl: string, storeId: string): Promise<OpenFgaClientInterface> {
   // Dynamic import to avoid pulling @openfga/sdk in dev mode
-  const { OpenFgaClient } = await import('@openfga/sdk');
+  const { OpenFgaClient, ClientWriteRequestOnDuplicateWrites } = await import('@openfga/sdk');
   const client = new OpenFgaClient({ apiUrl, storeId });
   return {
     check: (body) => client.check(body),
     listObjects: (body) => client.listObjects(body),
-    writeTuples: (tuples) => client.writeTuples(tuples),
+    writeTuples: (tuples, options) =>
+      client.writeTuples(
+        tuples,
+        options?.onDuplicate === 'ignore'
+          ? { conflict: { onDuplicateWrites: ClientWriteRequestOnDuplicateWrites.Ignore } }
+          : undefined,
+      ),
     deleteTuples: (tuples) => client.deleteTuples(tuples),
   };
 }

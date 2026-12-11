@@ -1,28 +1,32 @@
 /**
- * Bulk upsert route: POST /api/v1/bulk/upsert (ct patch 4).
+ * Bulk upsert route: POST /api/v1/bulk/upsert (ct patch 4, with the stage C review fixes).
  *
  * A connector (the CT bridge) loads a batch of objects and links in one atomic
- * request. Only a caller whose token carries an allowed `azp` (client id) and
- * the bridge role may call it. It is not a general write path: it takes only
- * declared, stored properties of schema types, and it never deletes.
+ * request. Only a caller whose token carries an allowed `azp` (client id), an
+ * allowed tenant and the bridge role may call it, and the batch may name only
+ * the types the deployment allows. It is not a general write path: it takes
+ * only declared, stored properties, and it never deletes.
  *
  * Pipeline, in order:
  *   1. a Bearer token is required, even in development (no dev-user fallback)
  *   2. authenticate the token
- *   3. the client and role gate (a refusal writes one denied audit record)
- *   4. the rate limiter
+ *   3. the rate limiter, before the gate: a refused caller costs no audit insert
+ *   4. the tenant, client and role gate (a refusal writes at most one denied
+ *      audit record per principal per minute)
  *   5. the body is parsed here, after auth, so unauthenticated callers cannot
  *      make the server parse a large body
  *   6. validate the body (any issue rejects the whole batch)
- *   7. bulkMutate, atomic, with the batch's keys
- *   8. relationship tuples for the links this batch created (mapped types only)
+ *   7. bulkMutate, atomic, with the batch's keys and the request's traceId
+ *   8. relationship tuples for the links this batch created or revived, for
+ *      link types the deployment allows to mint tuples
  *   9. one audit record for the batch
- *  10. respond
+ *  10. respond; every error envelope carries the request's traceId
  *
  * Responses and logs never contain a property value, an id, or the text of a
  * non-platform error: only codes, indexes and counts.
  */
 
+import { randomUUID } from 'node:crypto';
 import express from 'express';
 import type { Express, NextFunction, Request, RequestHandler, Response } from 'express';
 import type { EnumDefinition, FieldDefinition, ParsedSchema } from '@openfoundry/odl';
@@ -52,17 +56,25 @@ import type { RestResponse } from './types.js';
 
 export const BULK_UPSERT_PATH = '/api/v1/bulk/upsert';
 
+/** The OpenFGA base type for subjects. A tuple whose subject is this type is never minted. */
+const FGA_USER_TYPE = 'user';
+
 const HARD_MAX_OPS = 1000;
 const DEFAULT_MAX_BYTES = 4 * 1024 * 1024;
 const DEFAULT_ROLE = 'bridge';
 const MAX_STRING_BYTES = 64 * 1024;
 const MAX_ERRORS_IN_RESPONSE = 20;
+const MAX_FIELD_CHARS = 100;
+const DENIED_AUDIT_MAX_ENTRIES = 10_000;
+const MINUTE_MS = 60_000;
 
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,199}$/;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const DATE_TIME_PATTERN =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/;
 const SIZE_PATTERN = /^(\d+)\s*(b|kb|mb)?$/i;
+/** A UTF-16 code unit that is a surrogate without its partner. */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 const TOP_LEVEL_KEYS: ReadonlySet<string> = new Set(['batchId', 'compareProperty', 'operations']);
 const ZERO_COUNTS: BulkUpsertCounts = { created: 0, updated: 0, unchanged: 0 };
 
@@ -71,6 +83,12 @@ const ZERO_COUNTS: BulkUpsertCounts = { created: 0, updated: 0, unchanged: 0 };
 export interface BulkRouteConfig {
   /** Allowed values of the token's `azp` claim. */
   clientIds: string[];
+  /** Allowed token tenants. Must not be empty for the route to be mounted. */
+  tenants: string[];
+  /** Object and link type names the bridge may write. Must not be empty for the route to be mounted. */
+  types: string[];
+  /** Link types for which created or revived links mint ReBAC tuples. Empty: mint nothing. */
+  tupleLinkTypes: string[];
   /** Role the caller must hold. */
   role: string;
   /** Largest number of operations in one batch (never above 1000). */
@@ -80,23 +98,39 @@ export interface BulkRouteConfig {
 }
 
 /**
- * Reads the route configuration. Returns null when BULK_UPSERT_CLIENT_IDS is
- * unset or blank: the route is then not mounted. Throws on a malformed limit,
- * naming the variable (never its value).
+ * Reads the route configuration. Returns null unless BULK_UPSERT_CLIENT_IDS,
+ * BULK_UPSERT_TENANTS and BULK_UPSERT_TYPES are all set and non-empty: the route
+ * is then not mounted. Throws on a malformed limit or a wildcard, naming the
+ * variable (never its value).
  */
 export function parseBulkConfig(env: NodeJS.ProcessEnv): BulkRouteConfig | null {
-  const clientIds = (env['BULK_UPSERT_CLIENT_IDS'] ?? '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-  if (clientIds.length === 0) return null;
+  const clientIds = readList(env, 'BULK_UPSERT_CLIENT_IDS');
+  const tenants = readList(env, 'BULK_UPSERT_TENANTS');
+  const types = readList(env, 'BULK_UPSERT_TYPES');
+  const tupleLinkTypes = readList(env, 'BULK_UPSERT_TUPLE_LINK_TYPES');
+  if (clientIds.length === 0 || tenants.length === 0 || types.length === 0) return null;
   const role = env['BULK_UPSERT_ROLE']?.trim() || DEFAULT_ROLE;
   return {
     clientIds,
+    tenants,
+    types,
+    tupleLinkTypes,
     role,
     maxOps: parseMaxOps(env['BULK_UPSERT_MAX_OPS']),
     maxBytes: parseMaxBytes(env['BULK_UPSERT_MAX_BYTES']),
   };
+}
+
+/** A comma list: trimmed, empty entries dropped. A wildcard is refused. */
+function readList(env: NodeJS.ProcessEnv, name: string): string[] {
+  const items = (env[name] ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  if (items.some((s) => s.includes('*'))) {
+    throw new Error(`${name} must not contain a wildcard`);
+  }
+  return items;
 }
 
 function parseMaxOps(raw: string | undefined): number {
@@ -142,6 +176,28 @@ export interface MountOptions {
   cfg: BulkRouteConfig;
 }
 
+// ─── Body parsing and path ───
+
+/**
+ * True when the request is for the bulk route. Express routes case-insensitively
+ * and ignores one trailing slash or more, so this does the same: lower case, no
+ * query string, trailing slashes removed. A `//` prefix is not the route.
+ */
+export function isBulkUpsertPath(req: { url?: string; path?: string }): boolean {
+  const path = (req.url ?? req.path ?? '').split('?')[0]!.toLowerCase();
+  if (path.startsWith('//')) return false;
+  return path.replace(/\/+$/, '') === BULK_UPSERT_PATH;
+}
+
+/**
+ * The application's JSON body parser, which skips the bulk route: that route
+ * parses its own body after authentication, with its own limit.
+ */
+export function globalJsonBodyParser(limit: string = '1mb'): RequestHandler {
+  const parse = express.json({ limit });
+  return (req, res, next) => (isBulkUpsertPath(req) ? next() : parse(req, res, next));
+}
+
 // ─── Validation ───
 
 /** One problem with the batch. `index` is -1 for a batch-level problem. */
@@ -168,6 +224,7 @@ export function validateBulkBody(
     return { ok: false, status: 400, issues: [{ index: -1, code: 'INVALID_BODY' }] };
   }
   const issues: BulkIssue[] = [];
+  const allowed: ReadonlySet<string> = new Set(cfg.types);
 
   for (const key of Object.keys(body)) {
     if (key === 'tenantId') issues.push({ index: -1, code: 'TENANT_IN_BODY', field: key });
@@ -199,7 +256,7 @@ export function validateBulkBody(
   const valid: { index: number; op: BulkOperation }[] = [];
   const seen = new Set<string>();
   operations.forEach((raw: unknown, index: number) => {
-    const op = validateOperation(raw, index, schema, issues);
+    const op = validateOperation(raw, index, schema, allowed, issues);
     if (op === null) return;
     const key = operationKey(op);
     if (seen.has(key)) issues.push({ index, code: 'DUPLICATE_KEY' });
@@ -214,7 +271,15 @@ export function validateBulkBody(
       const declared =
         type !== undefined &&
         storedFields(type.fields, 'object').some((f) => f.name === compareProperty);
-      if (!declared) issues.push({ index, code: 'UNKNOWN_PROPERTY', field: 'compareProperty' });
+      if (!declared) {
+        issues.push({ index, code: 'UNKNOWN_PROPERTY', field: 'compareProperty' });
+      } else if (
+        op.properties[compareProperty] === undefined ||
+        op.properties[compareProperty] === null
+      ) {
+        // With compareProperty, every object of the batch carries it.
+        issues.push({ index, code: 'REQUIRED', field: compareProperty });
+      }
     }
   }
 
@@ -233,6 +298,7 @@ function validateOperation(
   raw: unknown,
   index: number,
   schema: ParsedSchema,
+  allowed: ReadonlySet<string>,
   issues: BulkIssue[],
 ): BulkOperation | null {
   const before = issues.length;
@@ -246,8 +312,8 @@ function validateOperation(
   if (Object.prototype.hasOwnProperty.call(raw, 'tenantId')) add('TENANT_IN_BODY', 'tenantId');
 
   let op: BulkOperation | null = null;
-  if (raw['op'] === 'upsertObject') op = objectOperation(raw, schema, add);
-  else if (raw['op'] === 'upsertLink') op = linkOperation(raw, schema, add);
+  if (raw['op'] === 'upsertObject') op = objectOperation(raw, schema, allowed, add);
+  else if (raw['op'] === 'upsertLink') op = linkOperation(raw, schema, allowed, add);
   else add('INVALID_OPERATION', 'op');
 
   return issues.length === before ? op : null;
@@ -256,6 +322,7 @@ function validateOperation(
 function objectOperation(
   raw: Record<string, unknown>,
   schema: ParsedSchema,
+  allowed: ReadonlySet<string>,
   add: (code: string, field?: string) => void,
 ): BulkOperation | null {
   checkKeys(raw, ['op', 'type', 'id', 'properties'], ['op', 'type', 'id', 'properties'], add);
@@ -265,6 +332,10 @@ function objectOperation(
   const id = raw['id'];
   if (id !== undefined && !isId(id)) add('INVALID_ID', 'id');
   if (objectType === undefined) return null;
+  if (!allowed.has(objectType.name)) {
+    add('TYPE_NOT_ALLOWED', 'type');
+    return null;
+  }
 
   const properties = validateProperties(
     raw['properties'],
@@ -280,6 +351,7 @@ function objectOperation(
 function linkOperation(
   raw: Record<string, unknown>,
   schema: ParsedSchema,
+  allowed: ReadonlySet<string>,
   add: (code: string, field?: string) => void,
 ): BulkOperation | null {
   checkKeys(
@@ -295,6 +367,10 @@ function linkOperation(
     if (raw[key] !== undefined && !isId(raw[key])) add('INVALID_ID', key);
   }
   if (linkType === undefined) return null;
+  if (!allowed.has(linkType.name)) {
+    add('TYPE_NOT_ALLOWED', 'linkType');
+    return null;
+  }
 
   const properties =
     raw['properties'] === undefined
@@ -408,7 +484,7 @@ function valueCode(value: unknown, field: FieldDefinition, enums: EnumDefinition
     case 'Phone':
     case 'URL':
     case 'Markdown':
-      if (typeof value !== 'string') return 'INVALID_VALUE';
+      if (typeof value !== 'string' || !isCleanText(value)) return 'INVALID_VALUE';
       return Buffer.byteLength(value, 'utf8') <= MAX_STRING_BYTES ? null : 'VALUE_TOO_LARGE';
     case 'Int':
       return typeof value === 'number' &&
@@ -430,10 +506,37 @@ function valueCode(value: unknown, field: FieldDefinition, enums: EnumDefinition
     case 'Date':
       return typeof value === 'string' && isCalendarDate(value) ? null : 'INVALID_VALUE';
     case 'JSON':
-      return null;
+      return jsonIsClean(value) ? null : 'INVALID_VALUE';
     default:
       return 'UNSUPPORTED_TYPE';
   }
+}
+
+/** Text Postgres and the platform cannot store: a NUL, or a lone surrogate. */
+function isCleanText(value: string): boolean {
+  return !value.includes('\u0000') && !LONE_SURROGATE.test(value);
+}
+
+/**
+ * Every string in a JSON value, and every object key, is clean text. Walks with
+ * an explicit stack so that a deeply nested value cannot exhaust the call stack.
+ */
+function jsonIsClean(root: unknown): boolean {
+  const stack: unknown[] = [root];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (typeof node === 'string') {
+      if (!isCleanText(node)) return false;
+    } else if (Array.isArray(node)) {
+      for (const item of node) stack.push(item);
+    } else if (node !== null && typeof node === 'object') {
+      for (const [key, item] of Object.entries(node)) {
+        if (!isCleanText(key)) return false;
+        stack.push(item);
+      }
+    }
+  }
+  return true;
 }
 
 function isCalendarDate(value: string): boolean {
@@ -508,14 +611,15 @@ function auditScope(body: unknown, schema: ParsedSchema): AuditScope {
 
 /**
  * Runs the batch for an authenticated, authorised caller: validate, write
- * atomically, mint tuples, audit, respond. Authentication, the client gate and
- * the rate limiter are applied by mountBulkUpsertRoute before this runs.
+ * atomically, mint tuples, audit, respond. Authentication, the rate limiter and
+ * the gate are applied by mountBulkUpsertRoute before this runs.
  */
 export async function handleBulkUpsert(
   body: unknown,
   user: AuthenticatedUserInfo,
   deps: BulkDeps,
   cfg: BulkRouteConfig,
+  traceId: string = randomUUID(),
 ): Promise<RestResponse> {
   const scope = auditScope(body, deps.schema);
   const checked = validateBulkBody(body, deps.schema, cfg);
@@ -535,7 +639,7 @@ export async function handleBulkUpsert(
     return validationFailed(checked.issues);
   }
 
-  const ctx: RequestContext = { tenantId: user.tenantId, actorId: user.id };
+  const ctx: RequestContext = { tenantId: user.tenantId, actorId: user.id, traceId };
   let result: BulkMutationResult;
   try {
     result = await deps.storage.bulkMutate(ctx, {
@@ -561,7 +665,7 @@ export async function handleBulkUpsert(
   }
 
   const upsert = result.upsert ?? { objects: ZERO_COUNTS, links: ZERO_COUNTS, createdLinks: [] };
-  const tuples = await mintTuples(upsert.createdLinks, deps);
+  const tuples = await mintTuples(upsert.createdLinks, deps, cfg);
   const audited = await tryAudit(deps, user, {
     result: 'success',
     scope,
@@ -592,18 +696,22 @@ export async function handleBulkUpsert(
 }
 
 /**
- * Tuples for links this batch created, for link types in the map only. The
- * relation, subject and object follow the action pipeline's syncLinkTuple.
- * Best effort: a failure is counted, never thrown.
+ * Tuples for links this batch created or revived, for link types the deployment
+ * lists for tuples and that the map knows. The relation, subject and object
+ * follow the action pipeline's syncLinkTuple. A subject of the OpenFGA user type
+ * is never minted. Best effort: a failure is counted, never thrown.
  */
 async function mintTuples(
   createdLinks: BulkCreatedLink[],
   deps: BulkDeps,
+  cfg: BulkRouteConfig,
 ): Promise<{ minted: number; failed: number }> {
+  const tupleTypes: ReadonlySet<string> = new Set(cfg.tupleLinkTypes);
   const tuples: { user: string; relation: string; object: string }[] = [];
   for (const link of createdLinks) {
+    if (!tupleTypes.has(link.linkType)) continue;
     const mapping = deps.linkTupleMap?.get(link.linkType);
-    if (mapping === undefined) continue;
+    if (mapping === undefined || mapping.toType === FGA_USER_TYPE) continue;
     tuples.push({
       user: `${mapping.toType}:${link.toId}`,
       relation: mapping.relation,
@@ -673,6 +781,39 @@ async function tryAudit(
   }
 }
 
+/**
+ * Admits at most one denied audit record per principal per minute. Bounded:
+ * expired minutes are dropped first, then the oldest entry when still full.
+ */
+export class DeniedAuditThrottle {
+  private readonly entries = new Map<string, number>();
+  private readonly maxEntries: number;
+
+  constructor(maxEntries: number = DENIED_AUDIT_MAX_ENTRIES) {
+    this.maxEntries = maxEntries;
+  }
+
+  /** True when a denied record for this principal may be written in this minute. */
+  admit(principalId: string, now: number = Date.now()): boolean {
+    const minute = Math.floor(now / MINUTE_MS);
+    const key = `${principalId}\u0000${minute}`;
+    if (this.entries.has(key)) return false;
+    if (this.entries.size >= this.maxEntries) {
+      for (const [k, m] of this.entries) if (m < minute) this.entries.delete(k);
+    }
+    if (this.entries.size >= this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest !== undefined) this.entries.delete(oldest);
+    }
+    this.entries.set(key, minute);
+    return true;
+  }
+
+  size(): number {
+    return this.entries.size;
+  }
+}
+
 // ─── Responses ───
 
 function errorResponse(
@@ -705,35 +846,69 @@ function batchTooLarge(message: string): RestResponse {
 }
 
 function validationFailed(issues: BulkIssue[]): RestResponse {
+  const typeRefused = issues.some((i) => i.code === 'TYPE_NOT_ALLOWED');
   return errorResponse(
-    'VALIDATION_ERROR',
+    typeRefused ? 'TYPE_NOT_ALLOWED' : 'VALIDATION_ERROR',
     'validation',
-    'The batch failed validation. Nothing was written.',
+    typeRefused
+      ? 'The batch names a type this client may not write. Nothing was written.'
+      : 'The batch failed validation. Nothing was written.',
     false,
     undefined,
-    { errorCount: issues.length, errors: issues.slice(0, MAX_ERRORS_IN_RESPONSE) },
+    {
+      errorCount: issues.length,
+      errors: issues.slice(0, MAX_ERRORS_IN_RESPONSE).map(capIssue),
+    },
   );
 }
 
-/** A storage refusal, mapped to its HTTP status. Only a platform error keeps its message. */
+/** An issue for the response: the field name is cut to a fixed length. */
+function capIssue(issue: BulkIssue): BulkIssue {
+  return issue.field === undefined
+    ? { index: issue.index, code: issue.code }
+    : { index: issue.index, code: issue.code, field: issue.field.slice(0, MAX_FIELD_CHARS) };
+}
+
+/**
+ * A storage refusal, mapped to its HTTP status. Only a platform error keeps its
+ * message, and a batch timeout is a retryable 503. The failing operation indexes
+ * (up to 20) are reported; no key or value is.
+ */
 function storageFailure(err: unknown): { code: string; response: RestResponse } {
   const client = toClientError(err);
   const details = isPlatformError(err) ? err.details : undefined;
-  const operationIndex =
-    details !== undefined && typeof details['operationIndex'] === 'number'
-      ? details['operationIndex']
-      : -1;
-  const errors = operationIndex >= 0 ? [{ index: operationIndex, code: client.code }] : [];
+  const errors = failedIndexes(details).map((index) => ({ index, code: client.code }));
+  const response = createRestErrorResponse({
+    code: client.code,
+    category: client.category,
+    message: client.message,
+    retryable: client.retryable,
+    details: { errorCount: 1, errors },
+  });
   return {
     code: client.code,
-    response: createRestErrorResponse({
-      code: client.code,
-      category: client.category,
-      message: client.message,
-      retryable: client.retryable,
-      details: { errorCount: 1, errors },
-    }),
+    response: client.code === 'BATCH_TIMEOUT' ? { ...response, status: 503 } : response,
   };
+}
+
+/** Operation indexes a storage error names: a list, or one index. Negative values mean the batch. */
+function failedIndexes(details: Record<string, unknown> | undefined): number[] {
+  if (details === undefined) return [];
+  const list = details['operationIndexes'];
+  if (Array.isArray(list)) {
+    return list
+      .filter((i): i is number => typeof i === 'number' && Number.isInteger(i) && i >= 0)
+      .slice(0, MAX_ERRORS_IN_RESPONSE);
+  }
+  const one = details['operationIndex'];
+  return typeof one === 'number' && Number.isInteger(one) && one >= 0 ? [one] : [];
+}
+
+/** Puts the request's traceId into an error envelope. Success bodies are unchanged. */
+function withTraceId(response: RestResponse, traceId: string): RestResponse {
+  const body = response.body as { error?: Record<string, unknown> };
+  if (body?.error === undefined) return response;
+  return { ...response, body: { ...body, error: { ...body.error, traceId } } } as RestResponse;
 }
 
 // ─── Logging ───
@@ -757,15 +932,19 @@ function safeErrorFields(err: unknown): { code?: string; constraint?: string } {
 
 /**
  * Mounts POST /api/v1/bulk/upsert. The route owns its body parser (server.ts
- * skips the global parser for this path) so that parsing happens after auth.
+ * skips the global parser for this path, see globalJsonBodyParser) so that
+ * parsing happens after authentication.
  */
 export function mountBulkUpsertRoute(app: Express, deps: BulkDeps, opts: MountOptions): void {
   const { authenticator, cfg } = opts;
   const parseJson = express.json({ limit: cfg.maxBytes });
+  const throttle = new DeniedAuditThrottle();
 
   app.post(BULK_UPSERT_PATH, async (req: Request, res: Response) => {
+    const traceId = randomUUID();
     const reply = (r: RestResponse): void => {
-      res.status(r.status).json(r.body);
+      const traced = withTraceId(r, traceId);
+      res.status(traced.status).json(traced.body);
     };
     try {
       const token = bearerToken(req);
@@ -782,18 +961,6 @@ export function mountBulkUpsertRoute(app: Express, deps: BulkDeps, opts: MountOp
         return;
       }
 
-      if (!isAllowedCaller(user, cfg)) {
-        await tryAudit(deps, user, {
-          result: 'denied',
-          scope: EMPTY_SCOPE,
-          tuples: { minted: 0, failed: 0 },
-          errorCodes: ['FORBIDDEN'],
-          denialReason: 'caller is not an allowed bulk upsert client',
-        });
-        reply(forbidden());
-        return;
-      }
-
       const limit = await deps.rateLimiter.check({
         tenantId: user.tenantId,
         principalId: user.id,
@@ -804,12 +971,27 @@ export function mountBulkUpsertRoute(app: Express, deps: BulkDeps, opts: MountOp
         return;
       }
 
+      const refusal = refusalOf(user, cfg);
+      if (refusal !== null) {
+        if (throttle.admit(user.id)) {
+          await tryAudit(deps, user, {
+            result: 'denied',
+            scope: EMPTY_SCOPE,
+            tuples: { minted: 0, failed: 0 },
+            errorCodes: ['FORBIDDEN'],
+            denialReason: refusal,
+          });
+        }
+        reply(forbidden());
+        return;
+      }
+
       const parsed = await parseBody(req, res, parseJson);
       if (!parsed.ok && parsed.tooLarge) {
         reply(batchTooLarge('The request body is larger than the configured limit'));
         return;
       }
-      reply(await handleBulkUpsert(parsed.ok ? req.body : undefined, user, deps, cfg));
+      reply(await handleBulkUpsert(parsed.ok ? req.body : undefined, user, deps, cfg, traceId));
     } catch (err) {
       logFailure('bulk upsert failed unexpectedly', err);
       reply(errorResponse('INTERNAL_ERROR', 'system', 'An internal error occurred', true));
@@ -824,12 +1006,14 @@ function bearerToken(req: Request): string | null {
   return token === '' ? null : token;
 }
 
-function isAllowedCaller(user: AuthenticatedUser, cfg: BulkRouteConfig): boolean {
-  return (
-    user.clientId !== undefined &&
-    cfg.clientIds.includes(user.clientId) &&
-    user.roles.includes(cfg.role)
-  );
+/** Why the caller may not bulk upsert, or null when it may. */
+function refusalOf(user: AuthenticatedUser, cfg: BulkRouteConfig): string | null {
+  if (user.clientId === undefined || !cfg.clientIds.includes(user.clientId)) {
+    return 'caller is not an allowed bulk upsert client';
+  }
+  if (!cfg.tenants.includes(user.tenantId)) return 'tenant is not allowed to bulk upsert';
+  if (!user.roles.includes(cfg.role)) return 'caller lacks the bulk upsert role';
+  return null;
 }
 
 type ParseResult = { ok: true } | { ok: false; tooLarge: boolean };

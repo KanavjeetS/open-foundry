@@ -1037,6 +1037,27 @@ export class MemoryStorageProvider implements StorageProvider {
             throw bulkOperationError(index, 'UNKNOWN_PROPERTY', 'validation', `Object type ${op.objectType} has no property ${name}`);
           }
         }
+        // A required property is always sent; with compareProperty, every object carries it.
+        const absent = (name: string): boolean =>
+          op.properties[name] === undefined || op.properties[name] === null;
+        for (const p of def.properties ?? []) {
+          if (p.required && absent(p.name)) {
+            throw bulkOperationError(
+              index,
+              'VALIDATION_ERROR',
+              'validation',
+              `Object type ${op.objectType} requires property ${p.name}`,
+            );
+          }
+        }
+        if (compareProperty !== undefined && absent(compareProperty)) {
+          throw bulkOperationError(
+            index,
+            'VALIDATION_ERROR',
+            'validation',
+            `Every object in an upsert batch must carry ${compareProperty}`,
+          );
+        }
         key = `o|${op.objectType}:${op.id}`;
       } else {
         const def = schema?.linkTypes.find((t) => t.name === op.linkType);
@@ -1065,7 +1086,7 @@ export class MemoryStorageProvider implements StorageProvider {
       const key = `${op.objectType}:${op.id}`;
       const existing = this._objects.get(key);
       if (existing && existing._tenantId !== ctx.tenantId) {
-        throw bulkOperationError(index, 'ID_CONFLICT', 'conflict', `Object ${op.objectType} ${op.id} is already in use`);
+        throw bulkOperationError(index, 'ID_CONFLICT', 'conflict', `Operation ${index}: ${op.objectType} id is already in use`);
       }
       const names = declared('object', op.objectType);
       const incoming = (name: string): unknown => (Object.hasOwn(op.properties, name) ? op.properties[name] ?? null : null);
@@ -1115,10 +1136,10 @@ export class MemoryStorageProvider implements StorageProvider {
       const fullKey = `${op.linkType}:${linkKey}`;
       const existing = this._links.get(fullKey);
       if (existing && existing._tenantId !== ctx.tenantId) {
-        throw bulkOperationError(index, 'ID_CONFLICT', 'conflict', `Link ${op.linkType} ${linkKey} is already in use`);
+        throw bulkOperationError(index, 'ID_CONFLICT', 'conflict', `Operation ${index}: ${op.linkType} id is already in use`);
       }
       if (existing && (existing._fromId !== op.fromId || existing._toId !== op.toId)) {
-        throw bulkOperationError(index, 'LINK_KEY_CONFLICT', 'conflict', `Link ${op.linkType} ${linkKey} already joins other objects`);
+        throw bulkOperationError(index, 'LINK_KEY_CONFLICT', 'conflict', `Operation ${index}: ${op.linkType} key already joins other objects`);
       }
       const names = declared('link', op.linkType);
       // A declared link `id` is the key; the operation cannot set it.
@@ -1133,8 +1154,18 @@ export class MemoryStorageProvider implements StorageProvider {
         linkCounts.unchanged++;
         return;
       }
+      // A soft-deleted link that is upserted again is revived: counted updated, but
+      // reported as created so that its ReBAC tuple is minted again.
       if (existing) {
         linkCounts.updated++;
+        if (existing._deletedAt !== undefined) {
+          createdLinks.push({
+            linkType: op.linkType,
+            linkId: linkKey,
+            fromId: op.fromId,
+            toId: op.toId,
+          });
+        }
       } else {
         linkCounts.created++;
         createdLinks.push({ linkType: op.linkType, linkId: linkKey, fromId: op.fromId, toId: op.toId });

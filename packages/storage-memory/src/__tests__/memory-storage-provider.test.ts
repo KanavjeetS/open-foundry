@@ -1170,6 +1170,67 @@ describe('MemoryStorageProvider', () => {
       expect(await countObjects('Invoice')).toBe(0);
     });
 
+    it('refuses an upsert that omits a required property, with VALIDATION_ERROR and nothing written', async () => {
+      await expect(
+        provider.bulkMutate(tenantA, batch([obj('sup:t:9', {}, 'Supplier')])),
+      ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+      expect(await countObjects('Supplier')).toBe(0);
+    });
+
+    it('with compareProperty set, every upserted object must carry it (VALIDATION_ERROR)', async () => {
+      await expect(
+        provider.bulkMutate(
+          tenantA,
+          batch(
+            [obj('inv:t:1', { amountEur: 1, ontHash: 'h1' }), obj('inv:t:2', { amountEur: 2 })],
+            { compareProperty: 'ontHash' },
+          ),
+        ),
+      ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+      expect(await countObjects('Invoice')).toBe(0);
+    });
+
+    it('a soft-deleted link upserted again is counted updated and reported as created', async () => {
+      await provider.bulkMutate(
+        tenantA,
+        batch([
+          obj('inv:t:1', {}),
+          obj('sup:t:1', { name: 'A' }, 'Supplier'),
+          link('BilledBy', 'inv:t:1', 'sup:t:1', { id: 'lk-revive' }),
+        ]),
+      );
+      await provider.deleteLink(tenantA, 'BilledBy', 'lk-revive');
+      const again = await provider.bulkMutate(
+        tenantA,
+        batch([link('BilledBy', 'inv:t:1', 'sup:t:1', { id: 'lk-revive' })]),
+      );
+      expect(again.upsert?.links).toEqual({ created: 0, updated: 1, unchanged: 0 });
+      expect(again.upsert?.createdLinks).toEqual([
+        { linkType: 'BilledBy', linkId: 'lk-revive', fromId: 'inv:t:1', toId: 'sup:t:1' },
+      ]);
+    });
+
+    it('an error message names the type and index, never a link key or object id', async () => {
+      await provider.bulkMutate(
+        tenantA,
+        batch([
+          obj('inv:t:1', {}),
+          obj('sup:t:1', { name: 'A' }, 'Supplier'),
+          obj('sup:t:2', { name: 'B' }, 'Supplier'),
+          link('BilledBy', 'inv:t:1', 'sup:t:1', { id: 'lk-secret-key' }),
+        ]),
+      );
+      const err = await provider
+        .bulkMutate(
+          tenantA,
+          batch([link('BilledBy', 'inv:t:1', 'sup:t:2', { id: 'lk-secret-key' })]),
+        )
+        .catch((e: unknown) => e as Error);
+      expect((err as { code?: string }).code).toBe('LINK_KEY_CONFLICT');
+      expect((err as Error).message).not.toContain('lk-secret-key');
+      expect((err as Error).message).not.toContain('inv:t:1');
+    });
+
     it('reports accepted operations, and no failures, for a successful batch', async () => {
       const result = await provider.bulkMutate(
         tenantA,

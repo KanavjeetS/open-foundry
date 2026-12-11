@@ -104,10 +104,18 @@ GraphQL contracts.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `BULK_UPSERT_CLIENT_IDS` | unset | Comma-separated `azp` values allowed to call the route. **Unset: the route is not mounted and returns 404.** |
+| `BULK_UPSERT_CLIENT_IDS` | unset | Comma-separated `azp` values allowed to call the route. |
+| `BULK_UPSERT_TENANTS` | unset | Comma-separated tenant ids the token's tenant must be in. |
+| `BULK_UPSERT_TYPES` | unset | Comma-separated object **and** link type names the bridge may write. A batch naming any other type is refused (`400 TYPE_NOT_ALLOWED`). |
+| `BULK_UPSERT_TUPLE_LINK_TYPES` | unset | Comma-separated link types whose created or revived links mint ReBAC tuples. Unset: no tuples are minted. |
 | `BULK_UPSERT_ROLE` | `bridge` | Role the caller's token must carry, in addition to an allowed client. |
 | `BULK_UPSERT_MAX_OPS` | `1000` | Operations per batch. Values above 1000 are capped at 1000. |
 | `BULK_UPSERT_MAX_BYTES` | `4mb` | Largest request body (`b`, `kb` or `mb` suffix). |
+
+**The route is mounted only when `BULK_UPSERT_CLIENT_IDS`, `BULK_UPSERT_TENANTS` and
+`BULK_UPSERT_TYPES` are all set and non-empty; otherwise it returns 404.** Each list is
+comma-separated, trimmed, and has empty entries dropped. A `*` in any of them is refused
+at startup, naming the variable.
 
 ### Request and response
 
@@ -134,41 +142,67 @@ GraphQL contracts.
 
 `200` returns `{"data":{"batchId","objects":{created,updated,unchanged},"links":{...},"tuples":{"minted","failed"}}}`.
 
-Errors use the standard envelope. A `400` carries `details.errorCount` and the first
-20 entries of `details.errors` as `{index, code, field?}`; `index` is `-1` for a
-batch-level problem. Responses never contain a property value, and a non-platform
-error is `INTERNAL_ERROR`.
+Errors use the standard envelope, and every error carries the request's `traceId`. A
+`400` carries `details.errorCount` and the first 20 entries of `details.errors` as
+`{index, code, field?}`; `index` is `-1` for a batch-level problem, and `field` is cut
+to 100 characters. A storage refusal lists up to 20 failing operation indexes. Responses
+never contain a property value, a key, or the text of a non-platform error (which is
+`INTERNAL_ERROR`).
+
+Across providers, only the error **code** is guaranteed identical. Which index or type is
+reported first may differ between the Postgres and memory providers.
 
 | Status | Code | Cause |
 |---|---|---|
-| 400 | `VALIDATION_ERROR` | Any validation issue. Nothing is written. |
+| 400 | `VALIDATION_ERROR` | Any validation issue, including a required property missing, `compareProperty` missing on an object, a NUL or lone surrogate in text, or a value of the wrong type. Nothing is written. |
+| 400 | `TYPE_NOT_ALLOWED` | The batch names a type outside `BULK_UPSERT_TYPES`. Nothing is written. |
 | 400 | `LINK_ENDPOINT_NOT_FOUND` | A link endpoint is missing or soft-deleted in the tenant. |
 | 401 | `UNAUTHENTICATED` | No Bearer token (required even in development), or an invalid token. |
-| 403 | `FORBIDDEN` | The token's `azp` is not allowed, or the role is missing. A denied audit record is written. |
+| 403 | `FORBIDDEN` | The token's `azp` is not allowed, its tenant is not in `BULK_UPSERT_TENANTS`, or the role is missing. A denied audit record is written at most once per principal per minute. |
 | 409 | `CARDINALITY_VIOLATION`, `LINK_KEY_CONFLICT`, `ID_CONFLICT` | Storage refused the batch. Nothing is written. |
 | 413 | `BATCH_TOO_LARGE` | More than the operation limit, or a body over the byte limit. |
-| 429 | `RATE_LIMITED` | The rate limiter refused the caller. |
+| 429 | `RATE_LIMITED` | The rate limiter refused the caller. The limiter runs before the client gate, so a refused caller is not audited. |
 | 500 | `AUDIT_WRITE_FAILED` | The batch committed but its audit record was not saved. Retrying is safe: every row is then `unchanged`. |
+| 503 | `BATCH_TIMEOUT` | The batch could not get its row locks in 5 s, or ran past its statement (30 s) or transaction (60 s) limit. Retryable; nothing is written. |
+
+Postgres bounds each batch's transaction with `lock_timeout` (5 s), `statement_timeout`
+(30 s) and `transaction_timeout` (60 s), set for that transaction only. A lock wait, a
+statement timeout or a transaction timeout is refused as `BATCH_TIMEOUT`. A deadlock
+victim is rerun by the storage layer, up to three attempts.
 
 ### Relationship tuples
 
-For each link this batch **created** whose type is in the OpenFGA link map, the
-route writes one tuple `(toType:toId, relation, fromType:fromId)` after the commit,
-in chunks of 100. Updated and unchanged links write nothing. Tuple writes are best
-effort: a failed write is counted in `tuples.failed`, the batch still returns `200`.
-When OpenFGA is not configured (including development), nothing is written.
+A tuple is minted for each link this batch **created**, or **revived** (a soft-deleted
+link sent again), when its type is both in the OpenFGA link map and in
+`BULK_UPSERT_TUPLE_LINK_TYPES`. The tuple is `(toType:toId, relation, fromType:fromId)`,
+written after the commit in chunks of 100. Updated and unchanged links write nothing.
+A tuple whose subject is the OpenFGA `user` type is never minted. Writes ignore
+duplicates (OpenFGA `on_duplicate: ignore`), so a tuple that already exists counts as
+minted and a replayed batch is harmless. Tuple writes are best effort: a failed chunk is
+counted in `tuples.failed`, and the batch still returns `200`. When OpenFGA is not
+configured (including development), or `BULK_UPSERT_TUPLE_LINK_TYPES` is unset, nothing
+is written.
 
 ### Audit
 
 One audit record per batch, written after the commit, also for `400`, `403` and `409`
 responses. It records `actor.type = connector`, the counts, the object and link type
 names, the tuple counts and the error codes. It holds no ids and no property values.
-A `413` is not audited, because no batch was accepted for processing.
+A `413` is not audited, because no batch was accepted for processing. A caller refused
+at the gate gets at most one denied record per principal per minute, so a refused
+client cannot make the audit store grow without bound.
+
+**Known limitation:** the audit record is written after the commit, not in the same
+transaction. If the process crashes after the commit and before the audit write, the
+batch's created and updated counts are lost (the rows are written). A retry of the same
+batch then reports them `unchanged`.
 
 ### Behaviour notes
 
 - Bulk writes do not update the AGE graph mirror, and they emit no per-row
   change events. Downstream consumers must read the batch response or the audit trail.
+- Memory and Postgres apply the same rules and return the same error codes. The reported
+  index and type of a refusal may differ between them.
 - FGA object ids are global across tenants. This is acceptable while `ct` is the
   only tenant; review it before any multi-tenant use.
 
@@ -185,7 +219,14 @@ Guidance for the `ct-bridge` client in the realm used by the platform:
   - `oidc-hardcoded-claim-mapper` setting `tenant_id = ct`.
   - `oidc-usermodel-realm-role-mapper` with `claim.name = roles`.
 - `azp` is `ct-bridge` automatically.
-- API environment: `BULK_UPSERT_CLIENT_IDS=ct-bridge`, `BULK_UPSERT_ROLE=bridge`.
+- Standard flow, direct access grants and implicit flow must stay **off** for `ct-bridge`.
+  A token that a user obtains through either flow would carry the same `azp` and the bridge role.
+- If the deployment's `roleMapping.mappings` is non-empty, a Keycloak role must map to
+  `bridge` for the service account. Otherwise the `bridge` role is never granted and every
+  call is refused with `403`.
+- API environment: `BULK_UPSERT_CLIENT_IDS=ct-bridge`, `BULK_UPSERT_TENANTS=ct`,
+  `BULK_UPSERT_TYPES=<the pack's object and link types the bridge writes>`,
+  `BULK_UPSERT_TUPLE_LINK_TYPES=<the link types that mint tuples>`, `BULK_UPSERT_ROLE=bridge`.
 
 ## Versioning
 

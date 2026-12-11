@@ -25,7 +25,13 @@ import {
 import type { AuthenticatedUser } from '@openfoundry/security';
 import { toOntologySchema } from '../schema-loader.js';
 import type { RateLimiter } from '../governance/index.js';
-import { parseBulkConfig, mountBulkUpsertRoute } from '../rest/bulk-route.js';
+import {
+  DeniedAuditThrottle,
+  globalJsonBodyParser,
+  isBulkUpsertPath,
+  parseBulkConfig,
+  mountBulkUpsertRoute,
+} from '../rest/bulk-route.js';
 import type { BulkDeps, BulkRouteConfig } from '../rest/bulk-route.js';
 
 // ─── Schema ───
@@ -113,7 +119,12 @@ const ALLOW_ALL: RateLimiter = {
 
 const PARSED: ParsedSchema = parseOdl(ODL);
 
-const CONFIG: BulkRouteConfig = parseBulkConfig({ BULK_UPSERT_CLIENT_IDS: 'ct-bridge' })!;
+const CONFIG: BulkRouteConfig = parseBulkConfig({
+  BULK_UPSERT_CLIENT_IDS: 'ct-bridge',
+  BULK_UPSERT_TENANTS: 'ct',
+  BULK_UPSERT_TYPES: 'Invoice,Supplier,BilledBy,Tagged',
+  BULK_UPSERT_TUPLE_LINK_TYPES: 'BilledBy',
+})!;
 
 interface Harness {
   url: string;
@@ -131,6 +142,9 @@ interface HarnessOptions {
   auditWriter?: BulkDeps['auditWriter'];
   authorizationService?: BulkDeps['authorizationService'];
   storage?: MemoryStorageProvider;
+  cfg?: BulkRouteConfig;
+  rateLimiter?: RateLimiter;
+  linkTupleMap?: BulkDeps['linkTupleMap'];
 }
 
 async function startHarness(opts: HarnessOptions = {}): Promise<Harness> {
@@ -166,6 +180,7 @@ async function startHarness(opts: HarnessOptions = {}): Promise<Harness> {
   const tupleWriteSpy = vi.spyOn(authorizationService, 'writeRelationships');
 
   const app: Express = express();
+  app.use(globalJsonBodyParser());
   mountBulkUpsertRoute(
     app,
     {
@@ -173,10 +188,10 @@ async function startHarness(opts: HarnessOptions = {}): Promise<Harness> {
       schema: PARSED,
       auditWriter,
       authorizationService,
-      linkTupleMap: LINK_TUPLE_MAP,
-      rateLimiter: ALLOW_ALL,
+      linkTupleMap: opts.linkTupleMap ?? LINK_TUPLE_MAP,
+      rateLimiter: opts.rateLimiter ?? ALLOW_ALL,
     },
-    { authenticator, isDev: true, cfg: CONFIG },
+    { authenticator, isDev: true, cfg: opts.cfg ?? CONFIG },
   );
 
   const server = http.createServer(app);
@@ -206,12 +221,12 @@ interface Reply {
 async function post(
   h: Harness,
   payload: unknown,
-  opts: { token?: string | null; raw?: string } = {},
+  opts: { token?: string | null; raw?: string; path?: string } = {},
 ): Promise<Reply> {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
   const token = opts.token === undefined ? 'token-bridge' : opts.token;
   if (token !== null) headers['authorization'] = `Bearer ${token}`;
-  const res = await fetch(`${h.url}/api/v1/bulk/upsert`, {
+  const res = await fetch(`${h.url}${opts.path ?? '/api/v1/bulk/upsert'}`, {
     method: 'POST',
     headers,
     body: opts.raw ?? JSON.stringify(payload),
@@ -250,18 +265,82 @@ describe('parseBulkConfig', () => {
     expect(parseBulkConfig({ BULK_UPSERT_CLIENT_IDS: ' , ' })).toBeNull();
   });
 
-  it('applies the defaults: role bridge, 1000 operations, 4 MB', () => {
-    expect(parseBulkConfig({ BULK_UPSERT_CLIENT_IDS: 'ct-bridge' })).toEqual({
+  it('applies the defaults: role bridge, 1000 operations, 4 MB, no tuple link types', () => {
+    expect(
+      parseBulkConfig({
+        BULK_UPSERT_CLIENT_IDS: 'ct-bridge',
+        BULK_UPSERT_TENANTS: 'ct',
+        BULK_UPSERT_TYPES: 'Invoice',
+      }),
+    ).toEqual({
       clientIds: ['ct-bridge'],
+      tenants: ['ct'],
+      types: ['Invoice'],
+      tupleLinkTypes: [],
       role: 'bridge',
       maxOps: 1000,
       maxBytes: 4 * 1024 * 1024,
     });
   });
 
+  it('is not mounted unless BULK_UPSERT_TENANTS and BULK_UPSERT_TYPES are both set', () => {
+    expect(
+      parseBulkConfig({ BULK_UPSERT_CLIENT_IDS: 'ct-bridge', BULK_UPSERT_TYPES: 'Invoice' }),
+    ).toBeNull();
+    expect(
+      parseBulkConfig({ BULK_UPSERT_CLIENT_IDS: 'ct-bridge', BULK_UPSERT_TENANTS: 'ct' }),
+    ).toBeNull();
+    expect(
+      parseBulkConfig({
+        BULK_UPSERT_CLIENT_IDS: 'ct-bridge',
+        BULK_UPSERT_TENANTS: ' , ',
+        BULK_UPSERT_TYPES: 'Invoice',
+      }),
+    ).toBeNull();
+    expect(
+      parseBulkConfig({
+        BULK_UPSERT_CLIENT_IDS: 'ct-bridge',
+        BULK_UPSERT_TENANTS: 'ct',
+        BULK_UPSERT_TYPES: '',
+      }),
+    ).toBeNull();
+  });
+
+  it('trims each list, drops empty entries, and reads the tuple link types', () => {
+    const cfg = parseBulkConfig({
+      BULK_UPSERT_CLIENT_IDS: ' ct-bridge ,, ',
+      BULK_UPSERT_TENANTS: ' ct , ,other ',
+      BULK_UPSERT_TYPES: 'Invoice, Supplier ,,BilledBy',
+      BULK_UPSERT_TUPLE_LINK_TYPES: ' BilledBy , ',
+    });
+    expect(cfg?.clientIds).toEqual(['ct-bridge']);
+    expect(cfg?.tenants).toEqual(['ct', 'other']);
+    expect(cfg?.types).toEqual(['Invoice', 'Supplier', 'BilledBy']);
+    expect(cfg?.tupleLinkTypes).toEqual(['BilledBy']);
+  });
+
+  it('refuses a wildcard in any list, naming the variable and never its value', () => {
+    for (const name of [
+      'BULK_UPSERT_CLIENT_IDS',
+      'BULK_UPSERT_TENANTS',
+      'BULK_UPSERT_TYPES',
+      'BULK_UPSERT_TUPLE_LINK_TYPES',
+    ]) {
+      const env: Record<string, string> = {
+        BULK_UPSERT_CLIENT_IDS: 'ct-bridge',
+        BULK_UPSERT_TENANTS: 'ct',
+        BULK_UPSERT_TYPES: 'Invoice',
+        [name]: '*',
+      };
+      expect(() => parseBulkConfig(env)).toThrow(name);
+    }
+  });
+
   it('reads a comma-separated client list and a role override', () => {
     const cfg = parseBulkConfig({
       BULK_UPSERT_CLIENT_IDS: 'ct-bridge, other-bridge',
+      BULK_UPSERT_TENANTS: 'ct',
+      BULK_UPSERT_TYPES: 'Invoice',
       BULK_UPSERT_ROLE: 'loader',
     });
     expect(cfg?.clientIds).toEqual(['ct-bridge', 'other-bridge']);
@@ -271,6 +350,8 @@ describe('parseBulkConfig', () => {
   it('caps BULK_UPSERT_MAX_OPS at the hard limit of 1000', () => {
     const cfg = parseBulkConfig({
       BULK_UPSERT_CLIENT_IDS: 'ct-bridge',
+      BULK_UPSERT_TENANTS: 'ct',
+      BULK_UPSERT_TYPES: 'Invoice',
       BULK_UPSERT_MAX_OPS: '5000',
     });
     expect(cfg?.maxOps).toBe(1000);
@@ -278,22 +359,47 @@ describe('parseBulkConfig', () => {
 
   it('accepts byte sizes in kb and mb', () => {
     expect(
-      parseBulkConfig({ BULK_UPSERT_CLIENT_IDS: 'x', BULK_UPSERT_MAX_BYTES: '512kb' })?.maxBytes,
+      parseBulkConfig({
+        BULK_UPSERT_CLIENT_IDS: 'x',
+        BULK_UPSERT_TENANTS: 'ct',
+        BULK_UPSERT_TYPES: 'Invoice',
+        BULK_UPSERT_MAX_BYTES: '512kb',
+      })?.maxBytes,
     ).toBe(524288);
     expect(
-      parseBulkConfig({ BULK_UPSERT_CLIENT_IDS: 'x', BULK_UPSERT_MAX_BYTES: '2mb' })?.maxBytes,
+      parseBulkConfig({
+        BULK_UPSERT_CLIENT_IDS: 'x',
+        BULK_UPSERT_TENANTS: 'ct',
+        BULK_UPSERT_TYPES: 'Invoice',
+        BULK_UPSERT_MAX_BYTES: '2mb',
+      })?.maxBytes,
     ).toBe(2097152);
   });
 
   it('rejects a malformed or non-positive limit, naming the variable', () => {
     expect(() =>
-      parseBulkConfig({ BULK_UPSERT_CLIENT_IDS: 'x', BULK_UPSERT_MAX_OPS: '0' }),
+      parseBulkConfig({
+        BULK_UPSERT_CLIENT_IDS: 'x',
+        BULK_UPSERT_TENANTS: 'ct',
+        BULK_UPSERT_TYPES: 'Invoice',
+        BULK_UPSERT_MAX_OPS: '0',
+      }),
     ).toThrow(/BULK_UPSERT_MAX_OPS/);
     expect(() =>
-      parseBulkConfig({ BULK_UPSERT_CLIENT_IDS: 'x', BULK_UPSERT_MAX_OPS: 'many' }),
+      parseBulkConfig({
+        BULK_UPSERT_CLIENT_IDS: 'x',
+        BULK_UPSERT_TENANTS: 'ct',
+        BULK_UPSERT_TYPES: 'Invoice',
+        BULK_UPSERT_MAX_OPS: 'many',
+      }),
     ).toThrow(/BULK_UPSERT_MAX_OPS/);
     expect(() =>
-      parseBulkConfig({ BULK_UPSERT_CLIENT_IDS: 'x', BULK_UPSERT_MAX_BYTES: 'big' }),
+      parseBulkConfig({
+        BULK_UPSERT_CLIENT_IDS: 'x',
+        BULK_UPSERT_TENANTS: 'ct',
+        BULK_UPSERT_TYPES: 'Invoice',
+        BULK_UPSERT_MAX_BYTES: 'big',
+      }),
     ).toThrow(/BULK_UPSERT_MAX_BYTES/);
   });
 });
@@ -702,6 +808,299 @@ describe('POST /api/v1/bulk/upsert', () => {
       expect(await failing.storage.getObject(CTX, 'Invoice', 'inv:audit:1')).not.toBeNull();
     } finally {
       await failing.close();
+    }
+  });
+});
+
+// ─── Stage C review fixes ───
+
+describe('POST /api/v1/bulk/upsert: stage C review fixes', () => {
+  let h: Harness;
+
+  beforeEach(async () => {
+    h = await startHarness();
+  });
+
+  afterEach(async () => {
+    await h.close();
+  });
+
+  it('B1 refuses a token whose tenant is not in BULK_UPSERT_TENANTS with 403 and one denied audit record', async () => {
+    const other = await startHarness({ cfg: { ...CONFIG, tenants: ['other'] } });
+    try {
+      const r = await post(other, batch('b-tenant', [invoiceOp('inv:t1:1')]));
+      expect(r.status).toBe(403);
+      expect(other.bulkSpy).not.toHaveBeenCalled();
+      expect(other.auditStore.all()).toHaveLength(1);
+      expect(other.auditStore.all()[0]!.detail.result).toBe('denied');
+    } finally {
+      await other.close();
+    }
+  });
+
+  it('B2 refuses a batch that names a type outside BULK_UPSERT_TYPES with 400 TYPE_NOT_ALLOWED', async () => {
+    const narrow = await startHarness({ cfg: { ...CONFIG, types: ['Invoice'] } });
+    try {
+      const r = await post(
+        narrow,
+        batch('b-type', [invoiceOp('inv:ty:1'), supplierOp('sup:ty:1')]),
+      );
+      expect(r.status).toBe(400);
+      expect(r.body.error.code).toBe('TYPE_NOT_ALLOWED');
+      expect(errorCodes(r)).toEqual(['TYPE_NOT_ALLOWED']);
+      expect(narrow.bulkSpy).not.toHaveBeenCalled();
+    } finally {
+      await narrow.close();
+    }
+  });
+
+  it('B3 mints no tuple for a link type outside BULK_UPSERT_TUPLE_LINK_TYPES', async () => {
+    const none = await startHarness({ cfg: { ...CONFIG, tupleLinkTypes: [] } });
+    try {
+      const r = await post(
+        none,
+        batch('b-notuple', [
+          invoiceOp('inv:nt:1'),
+          supplierOp('sup:nt:1'),
+          linkOp('BilledBy', 'inv:nt:1', 'sup:nt:1'),
+        ]),
+      );
+      expect(r.status).toBe(200);
+      expect(r.body.data.tuples).toEqual({ minted: 0, failed: 0 });
+      expect(none.tupleWriteSpy).not.toHaveBeenCalled();
+    } finally {
+      await none.close();
+    }
+  });
+
+  it('B4 mints the tuple again for a soft-deleted link that the batch revives', async () => {
+    const link = linkOp('BilledBy', 'inv:rv:1', 'sup:rv:1', { id: 'lk-rv-1' });
+    await post(h, batch('b-rv-1', [invoiceOp('inv:rv:1'), supplierOp('sup:rv:1'), link]));
+    await h.storage.deleteLink(CTX, 'BilledBy', 'lk-rv-1');
+    const r = await post(h, batch('b-rv-2', [link]));
+    expect(r.status).toBe(200);
+    expect(r.body.data.links.updated).toBe(1);
+    expect(r.body.data.tuples).toEqual({ minted: 1, failed: 0 });
+  });
+
+  it('B5 never mints a tuple whose subject is the OpenFGA user type', async () => {
+    const userMap = await startHarness({
+      cfg: { ...CONFIG, tupleLinkTypes: ['BilledBy'] },
+      linkTupleMap: new Map([
+        ['BilledBy', { relation: 'billed_by', fromType: 'Invoice', toType: 'user' }],
+      ]),
+    });
+    try {
+      const r = await post(
+        userMap,
+        batch('b-user', [
+          invoiceOp('inv:us:1'),
+          supplierOp('sup:us:1'),
+          linkOp('BilledBy', 'inv:us:1', 'sup:us:1'),
+        ]),
+      );
+      expect(r.status).toBe(200);
+      expect(r.body.data.tuples).toEqual({ minted: 0, failed: 0 });
+      expect(userMap.tupleWriteSpy).not.toHaveBeenCalled();
+    } finally {
+      await userMap.close();
+    }
+  });
+
+  it('B6 runs the rate limiter before the client gate: a refused caller gets 429 and no audit record', async () => {
+    const denyAll: RateLimiter = {
+      check: () => ({ allowed: false, remaining: 0, resetAt: Date.now() + 60_000 }),
+    };
+    const limited = await startHarness({ rateLimiter: denyAll });
+    try {
+      const r = await post(limited, batch('b-rl', [invoiceOp('inv:rl:1')]), {
+        token: 'token-other-client',
+      });
+      expect(r.status).toBe(429);
+      expect(limited.auditStore.all()).toHaveLength(0);
+    } finally {
+      await limited.close();
+    }
+  });
+
+  it('B7 writes at most one denied audit record per principal per minute', async () => {
+    for (let i = 0; i < 3; i++) {
+      const r = await post(h, batch(`b-dn-${i}`, [invoiceOp(`inv:dn:${i}`)]), {
+        token: 'token-other-client',
+      });
+      expect(r.status).toBe(403);
+    }
+    expect(h.auditStore.all()).toHaveLength(1);
+  });
+
+  it('B8 bounds the denied-audit throttle, and a new minute admits the principal again', () => {
+    const throttle = new DeniedAuditThrottle(2);
+    expect(throttle.admit('p1', 0)).toBe(true);
+    expect(throttle.admit('p1', 1_000)).toBe(false);
+    expect(throttle.admit('p1', 61_000)).toBe(true);
+    throttle.admit('p2', 61_000);
+    throttle.admit('p3', 61_000);
+    expect(throttle.size()).toBeLessThanOrEqual(2);
+  });
+
+  it('B9 with compareProperty set, requires a value for it on every object (REQUIRED)', async () => {
+    const r = await post(
+      h,
+      batch('b-cp', [invoiceOp('inv:cp:1', { amountEur: 1 })], { compareProperty: 'ontHash' }),
+    );
+    expect(r.status).toBe(400);
+    expect(r.body.error.details.errors).toEqual([
+      expect.objectContaining({ index: 0, code: 'REQUIRED' }),
+    ]);
+    expect(h.bulkSpy).not.toHaveBeenCalled();
+  });
+
+  it('B10 refuses U+0000 and lone surrogates in strings and JSON keys or values, with INVALID_VALUE', async () => {
+    for (const s of ['a\u0000b', 'lone\ud800end', 'low\udc00']) {
+      const r = await post(
+        h,
+        batch('b-bad', [invoiceOp('inv:bad:1', { amountEur: 1, ontHash: s })]),
+      );
+      expect(r.status).toBe(400);
+      expect(errorCodes(r)).toEqual(['INVALID_VALUE']);
+    }
+    const inValue = await post(
+      h,
+      batch('b-badj', [invoiceOp('inv:bad:2', { amountEur: 1, payload: { k: ['x\u0000'] } })]),
+    );
+    expect(errorCodes(inValue)).toEqual(['INVALID_VALUE']);
+    const inKey = await post(
+      h,
+      batch('b-badk', [invoiceOp('inv:bad:3', { amountEur: 1, payload: { ['k\u0000']: 1 } })]),
+    );
+    expect(errorCodes(inKey)).toEqual(['INVALID_VALUE']);
+    expect(h.bulkSpy).not.toHaveBeenCalled();
+  });
+
+  it('B11 caps the field name in a 400 entry at 100 characters', async () => {
+    const r = await post(
+      h,
+      batch('b-long', [invoiceOp('inv:long:1', { amountEur: 1, ['p'.repeat(300)]: 1 })]),
+    );
+    expect(r.status).toBe(400);
+    const field = (r.body.error.details.errors as { field?: string }[])[0]!.field!;
+    expect(field.length).toBeLessThanOrEqual(100);
+  });
+
+  it('B12 lists at most 20 operation indexes from a storage refusal, and echoes no link key', async () => {
+    h.bulkSpy.mockImplementationOnce(async () => {
+      throw new OpenFoundryError({
+        code: 'LINK_ENDPOINT_NOT_FOUND',
+        category: 'validation',
+        message: 'A link endpoint does not exist or is soft-deleted',
+        details: { operationIndexes: Array.from({ length: 25 }, (_, i) => i) },
+      });
+    });
+    const r = await post(h, batch('b-many', [invoiceOp('inv:many:1')]));
+    expect(r.status).toBe(400);
+    const errors = r.body.error.details.errors as { index: number; code: string }[];
+    expect(errors).toHaveLength(20);
+    expect(errors[0]).toEqual({ index: 0, code: 'LINK_ENDPOINT_NOT_FOUND' });
+    expect(errors[19]).toEqual({ index: 19, code: 'LINK_ENDPOINT_NOT_FOUND' });
+  });
+
+  it('B13 answers a storage timeout with a retryable 503 BATCH_TIMEOUT and no storage text', async () => {
+    h.bulkSpy.mockImplementationOnce(async () => {
+      throw new OpenFoundryError({
+        code: 'BATCH_TIMEOUT',
+        category: 'timeout',
+        message: 'canceling statement lk-secret due to lock timeout',
+        retryable: true,
+      });
+    });
+    const r = await post(h, batch('b-to', [invoiceOp('inv:to:1')]));
+    expect(r.status).toBe(503);
+    expect(r.body.error.code).toBe('BATCH_TIMEOUT');
+    expect(r.body.error.retryable).toBe(true);
+    expect(r.text).not.toContain('lk-secret');
+  });
+
+  it('B14 puts a traceId in every error envelope', async () => {
+    const r = await post(h, batch('b-trace', [invoiceOp('inv:tr:1', { amountEur: 'x' })]));
+    expect(r.status).toBe(400);
+    expect(typeof r.body.error.traceId).toBe('string');
+    expect(r.body.error.traceId.length).toBeGreaterThan(0);
+  });
+
+  it('A5a is not mounted when the configuration is unset (404)', async () => {
+    const bare = express();
+    bare.use(globalJsonBodyParser());
+    const server = http.createServer(bare);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const port = (server.address() as AddressInfo).port;
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/v1/bulk/upsert`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer token-bridge' },
+        body: '{}',
+      });
+      expect(res.status).toBe(404);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('A5b a 2 MB body from a valid caller reaches the route, not the 1 MB global parser', async () => {
+    const r = await post(
+      h,
+      batch('b-big', [invoiceOp('inv:big:1', { amountEur: 1, note: 'x'.repeat(2 * 1024 * 1024) })]),
+    );
+    expect(r.status).toBe(400);
+    expect(r.body.error.code).toBe('VALIDATION_ERROR');
+    expect(errorCodes(r)).toEqual(['VALUE_TOO_LARGE']);
+  });
+
+  it('A5c a case-variant path with a 2 MB body and no token is refused 401 before the body is parsed', async () => {
+    const raw = JSON.stringify({
+      batchId: 'b-pad',
+      operations: [],
+      pad: 'x'.repeat(2 * 1024 * 1024),
+    });
+    const r = await post(h, undefined, { token: null, raw, path: '/API/V1/BULK/UPSERT' });
+    expect(r.status).toBe(401);
+  });
+
+  it('A5d a case-variant path with a body over the route limit is refused 413 by the route', async () => {
+    const raw = JSON.stringify({
+      batchId: 'b-huge',
+      operations: [],
+      pad: 'x'.repeat(5 * 1024 * 1024),
+    });
+    const r = await post(h, undefined, { raw, path: '/API/V1/BULK/UPSERT/' });
+    expect(r.status).toBe(413);
+    expect(r.body.error.code).toBe('BATCH_TOO_LARGE');
+  });
+});
+
+describe('isBulkUpsertPath', () => {
+  const at = (url: string): { url: string } => ({ url });
+
+  it('matches the route path, ignoring case, trailing slashes and the query string', () => {
+    for (const u of [
+      '/api/v1/bulk/upsert',
+      '/API/V1/BULK/UPSERT',
+      '/api/v1/bulk/upsert/',
+      '/api/v1/bulk/upsert///',
+      '/api/v1/bulk/upsert?x=1',
+      '/Api/V1/Bulk/Upsert/?a=b',
+    ]) {
+      expect(isBulkUpsertPath(at(u)), u).toBe(true);
+    }
+  });
+
+  it('does not match a //-prefixed path or a near miss', () => {
+    for (const u of [
+      '//api/v1/bulk/upsert',
+      '/api/v1/bulk/upserts',
+      '/api/v1/bulk',
+      '/api/v1/bulk/upsert/extra',
+    ]) {
+      expect(isBulkUpsertPath(at(u)), u).toBe(false);
     }
   });
 });
