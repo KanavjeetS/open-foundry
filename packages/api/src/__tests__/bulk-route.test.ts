@@ -981,7 +981,7 @@ describe('POST /api/v1/bulk/upsert: stage C review fixes', () => {
     }
   });
 
-  it('B6 runs the rate limiter before the client gate: a refused caller gets 429 and no audit record', async () => {
+  it('B6 gates the caller before the rate limiter: a refused caller gets 403 and is audited even when limited', async () => {
     const denyAll: RateLimiter = {
       check: () => ({ allowed: false, remaining: 0, resetAt: Date.now() + 60_000 }),
     };
@@ -990,8 +990,37 @@ describe('POST /api/v1/bulk/upsert: stage C review fixes', () => {
       const r = await post(limited, batch('b-rl', [invoiceOp('inv.rl.1')]), {
         token: 'token-other-client',
       });
+      expect(r.status).toBe(403);
+      expect(limited.auditStore.all()).toHaveLength(1);
+      expect(limited.auditStore.all()[0]!.detail.result).toBe('denied');
+    } finally {
+      await limited.close();
+    }
+  });
+
+  it('B6b rate-limits an allowed caller after the gate: 429 with no batch written and no audit record', async () => {
+    const denyAll: RateLimiter = {
+      check: () => ({ allowed: false, remaining: 0, resetAt: Date.now() + 60_000 }),
+    };
+    const limited = await startHarness({ rateLimiter: denyAll });
+    try {
+      const r = await post(limited, batch('b-rl2', [invoiceOp('inv.rl2.1')]));
       expect(r.status).toBe(429);
+      expect(r.body.error.code).toBe('RATE_LIMITED');
+      expect(limited.bulkSpy).not.toHaveBeenCalled();
       expect(limited.auditStore.all()).toHaveLength(0);
+    } finally {
+      await limited.close();
+    }
+  });
+
+  it('B6c a caller with no token gets 401 before the rate limiter is consulted', async () => {
+    const check = vi.fn(() => ({ allowed: false, remaining: 0, resetAt: Date.now() + 60_000 }));
+    const limited = await startHarness({ rateLimiter: { check } });
+    try {
+      const r = await post(limited, batch('b-rl3', [invoiceOp('inv.rl3.1')]), { token: null });
+      expect(r.status).toBe(401);
+      expect(check).not.toHaveBeenCalled();
     } finally {
       await limited.close();
     }

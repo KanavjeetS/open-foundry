@@ -167,7 +167,7 @@ reported first may differ between the Postgres and memory providers.
 | 403 | `FORBIDDEN` | The token's `azp` is not allowed, its tenant is not in `BULK_UPSERT_TENANTS`, or the role is missing. A denied audit record is written at most once per principal per minute. |
 | 409 | `CARDINALITY_VIOLATION`, `LINK_KEY_CONFLICT`, `ID_CONFLICT` | Storage refused the batch. Nothing is written. |
 | 413 | `BATCH_TOO_LARGE` | More than the operation limit, or a body over the byte limit. |
-| 429 | `RATE_LIMITED` | The rate limiter refused the caller. The limiter runs before the client gate, so a refused caller is not audited. |
+| 429 | `RATE_LIMITED` | The rate limiter refused an allowed caller. The limiter runs after the client gate, so a caller refused by the gate is audited (above) even when it is also over the limit. Nothing is written. |
 | 500 | `AUDIT_WRITE_FAILED` | The batch committed but its audit record was not saved. Retrying is safe: every row is then `unchanged`. |
 | 503 | `BATCH_TIMEOUT` | The batch could not get its row locks in 5 s, or ran past its statement (30 s) or transaction (60 s) limit. Retryable; nothing is written. |
 

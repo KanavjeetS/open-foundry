@@ -10,9 +10,10 @@
  * Pipeline, in order:
  *   1. a Bearer token is required, even in development (no dev-user fallback)
  *   2. authenticate the token
- *   3. the rate limiter, before the gate: a refused caller costs no audit insert
- *   4. the tenant, client and role gate (a refusal writes at most one denied
+ *   3. the tenant, client and role gate (a refusal writes at most one denied
  *      audit record per principal per minute)
+ *   4. the rate limiter, after the gate: a refused caller is always audited,
+ *      and an allowed caller that is limited gets 429 with no audit record
  *   5. the body is parsed here, after auth, so unauthenticated callers cannot
  *      make the server parse a large body
  *   6. validate the body (any issue rejects the whole batch)
@@ -971,16 +972,6 @@ export function mountBulkUpsertRoute(app: Express, deps: BulkDeps, opts: MountOp
         return;
       }
 
-      const limit = await deps.rateLimiter.check({
-        tenantId: user.tenantId,
-        principalId: user.id,
-      } as RateLimitIdentity);
-      if (!limit.allowed) {
-        res.setHeader('Retry-After', String(Math.ceil((limit.resetAt - Date.now()) / 1000)));
-        reply(errorResponse('RATE_LIMITED', 'rate_limit', 'Rate limit exceeded', true));
-        return;
-      }
-
       const refusal = refusalOf(user, cfg);
       if (refusal !== null) {
         if (throttle.admit(user.id)) {
@@ -993,6 +984,16 @@ export function mountBulkUpsertRoute(app: Express, deps: BulkDeps, opts: MountOp
           });
         }
         reply(forbidden());
+        return;
+      }
+
+      const limit = await deps.rateLimiter.check({
+        tenantId: user.tenantId,
+        principalId: user.id,
+      } as RateLimitIdentity);
+      if (!limit.allowed) {
+        res.setHeader('Retry-After', String(Math.ceil((limit.resetAt - Date.now()) / 1000)));
+        reply(errorResponse('RATE_LIMITED', 'rate_limit', 'Rate limit exceeded', true));
         return;
       }
 
