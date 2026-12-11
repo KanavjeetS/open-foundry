@@ -311,12 +311,46 @@ describe('parseBulkConfig', () => {
       BULK_UPSERT_CLIENT_IDS: ' ct-bridge ,, ',
       BULK_UPSERT_TENANTS: ' ct , ,other ',
       BULK_UPSERT_TYPES: 'Invoice, Supplier ,,BilledBy',
-      BULK_UPSERT_TUPLE_LINK_TYPES: ' BilledBy , ',
     });
     expect(cfg?.clientIds).toEqual(['ct-bridge']);
     expect(cfg?.tenants).toEqual(['ct', 'other']);
     expect(cfg?.types).toEqual(['Invoice', 'Supplier', 'BilledBy']);
-    expect(cfg?.tupleLinkTypes).toEqual(['BilledBy']);
+    const tuples = parseBulkConfig({
+      BULK_UPSERT_CLIENT_IDS: 'ct-bridge',
+      BULK_UPSERT_TENANTS: ' ct , ',
+      BULK_UPSERT_TYPES: 'Invoice, Supplier ,,BilledBy',
+      BULK_UPSERT_TUPLE_LINK_TYPES: ' BilledBy , ',
+    });
+    expect(tuples?.tupleLinkTypes).toEqual(['BilledBy']);
+  });
+
+  it('refuses relationship tuples when more than one bulk tenant is allowed', () => {
+    expect(() =>
+      parseBulkConfig({
+        BULK_UPSERT_CLIENT_IDS: 'ct-bridge',
+        BULK_UPSERT_TENANTS: 'ct,other',
+        BULK_UPSERT_TYPES: 'Invoice,Supplier,BilledBy',
+        BULK_UPSERT_TUPLE_LINK_TYPES: 'BilledBy',
+      }),
+    ).toThrow(/BULK_UPSERT_TUPLE_LINK_TYPES/);
+  });
+
+  it('allows tuples with exactly one bulk tenant, and several tenants when no tuple types are set', () => {
+    expect(
+      parseBulkConfig({
+        BULK_UPSERT_CLIENT_IDS: 'ct-bridge',
+        BULK_UPSERT_TENANTS: 'ct',
+        BULK_UPSERT_TYPES: 'Invoice,Supplier,BilledBy',
+        BULK_UPSERT_TUPLE_LINK_TYPES: 'BilledBy',
+      })?.tupleLinkTypes,
+    ).toEqual(['BilledBy']);
+    expect(
+      parseBulkConfig({
+        BULK_UPSERT_CLIENT_IDS: 'ct-bridge',
+        BULK_UPSERT_TENANTS: 'ct,other',
+        BULK_UPSERT_TYPES: 'Invoice',
+      })?.tenants,
+    ).toEqual(['ct', 'other']);
   });
 
   it('refuses a wildcard in any list, naming the variable and never its value', () => {

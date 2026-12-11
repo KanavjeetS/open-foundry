@@ -103,8 +103,8 @@ export interface BulkRouteConfig {
 /**
  * Reads the route configuration. Returns null unless BULK_UPSERT_CLIENT_IDS,
  * BULK_UPSERT_TENANTS and BULK_UPSERT_TYPES are all set and non-empty: the route
- * is then not mounted. Throws on a malformed limit or a wildcard, naming the
- * variable (never its value).
+ * is then not mounted. Throws on a malformed limit, a wildcard, or tuple link
+ * types together with more than one tenant, naming the variable (never its value).
  */
 export function parseBulkConfig(env: NodeJS.ProcessEnv): BulkRouteConfig | null {
   const clientIds = readList(env, 'BULK_UPSERT_CLIENT_IDS');
@@ -112,6 +112,13 @@ export function parseBulkConfig(env: NodeJS.ProcessEnv): BulkRouteConfig | null 
   const types = readList(env, 'BULK_UPSERT_TYPES');
   const tupleLinkTypes = readList(env, 'BULK_UPSERT_TUPLE_LINK_TYPES');
   if (clientIds.length === 0 || tenants.length === 0 || types.length === 0) return null;
+  // A relationship tuple carries no tenant, so one tuple would be read by every
+  // tenant's checks. Tuples are therefore allowed only while a single tenant is.
+  if (tupleLinkTypes.length > 0 && tenants.length > 1) {
+    throw new Error(
+      'BULK_UPSERT_TUPLE_LINK_TYPES requires exactly one BULK_UPSERT_TENANTS entry: relationship tuples are not tenant-qualified',
+    );
+  }
   const role = env['BULK_UPSERT_ROLE']?.trim() || DEFAULT_ROLE;
   return {
     clientIds,

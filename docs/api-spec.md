@@ -117,6 +117,10 @@ GraphQL contracts.
 comma-separated, trimmed, and has empty entries dropped. A `*` in any of them is refused
 at startup, naming the variable.
 
+**Tuples need a single tenant.** A relationship tuple carries no tenant, so
+`BULK_UPSERT_TUPLE_LINK_TYPES` is refused at startup (naming the variable) when
+`BULK_UPSERT_TENANTS` lists more than one tenant. Tenant-qualified tuples are a later change.
+
 ### Request and response
 
 ```json
@@ -183,7 +187,7 @@ duplicates (OpenFGA `on_duplicate: ignore`), so a tuple that already exists coun
 minted and a replayed batch is harmless. Tuple writes are best effort: a failed chunk is
 counted in `tuples.failed`, and the batch still returns `200`. When OpenFGA is not
 configured (including development), or `BULK_UPSERT_TUPLE_LINK_TYPES` is unset, nothing
-is written.
+is written. Tuples are minted only for a single bulk tenant (see Configuration).
 
 ### Audit
 
@@ -205,8 +209,8 @@ batch then reports them `unchanged`.
   change events. Downstream consumers must read the batch response or the audit trail.
 - Memory and Postgres apply the same rules and return the same error codes. The reported
   index and type of a refusal may differ between them.
-- FGA object ids are global across tenants. This is acceptable while `ct` is the
-  only tenant; review it before any multi-tenant use.
+- FGA object ids are global across tenants. Tuples are therefore enforced to a single
+  tenant (see Relationship tuples); review this before any multi-tenant use.
 
 ### Keycloak client for the bridge
 
