@@ -121,6 +121,10 @@ at startup, naming the variable.
 `BULK_UPSERT_TUPLE_LINK_TYPES` is refused at startup (naming the variable) when
 `BULK_UPSERT_TENANTS` lists more than one tenant. Tenant-qualified tuples are a later change.
 
+**Tuple link types stay inside the allowlist.** Every entry of
+`BULK_UPSERT_TUPLE_LINK_TYPES` must also be in `BULK_UPSERT_TYPES`, and both of its endpoint
+types must be too. Otherwise startup fails, naming the variable or the missing endpoint type.
+
 ### Request and response
 
 ```json

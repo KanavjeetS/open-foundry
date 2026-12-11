@@ -120,6 +120,9 @@ export function parseBulkConfig(env: NodeJS.ProcessEnv): BulkRouteConfig | null 
       'BULK_UPSERT_TUPLE_LINK_TYPES requires exactly one BULK_UPSERT_TENANTS entry: relationship tuples are not tenant-qualified',
     );
   }
+  if (tupleLinkTypes.some((name) => !types.includes(name))) {
+    throw new Error('BULK_UPSERT_TUPLE_LINK_TYPES must each also be listed in BULK_UPSERT_TYPES');
+  }
   const role = env['BULK_UPSERT_ROLE']?.trim() || DEFAULT_ROLE;
   return {
     clientIds,
@@ -942,12 +945,37 @@ function safeErrorFields(err: unknown): { code?: string; constraint?: string } {
 // ─── Mounting ───
 
 /**
+ * Refuses to start unless both endpoint types of every tuple link type are in
+ * BULK_UPSERT_TYPES. A tuple lets its subject act on the object, so an endpoint
+ * outside the allowlist would grant a relation on an existing object of a type
+ * the bridge may not write. Checked against the schema: the tuple map holds
+ * snake_case OpenFGA names, not the schema's type names.
+ */
+export function assertTupleEndpointsAllowed(cfg: BulkRouteConfig, schema: ParsedSchema): void {
+  const allowed: ReadonlySet<string> = new Set(cfg.types);
+  for (const linkName of cfg.tupleLinkTypes) {
+    const link = schema.linkTypes.find((lt) => lt.name === linkName);
+    if (link === undefined) {
+      throw new Error('BULK_UPSERT_TUPLE_LINK_TYPES names a link type the schema does not declare');
+    }
+    for (const endpoint of [link.from, link.to]) {
+      if (!allowed.has(endpoint)) {
+        throw new Error(
+          `BULK_UPSERT_TYPES must include ${endpoint}: it is an endpoint of a BULK_UPSERT_TUPLE_LINK_TYPES link`,
+        );
+      }
+    }
+  }
+}
+
+/**
  * Mounts POST /api/v1/bulk/upsert. The route owns its body parser (server.ts
  * skips the global parser for this path, see globalJsonBodyParser) so that
  * parsing happens after authentication.
  */
 export function mountBulkUpsertRoute(app: Express, deps: BulkDeps, opts: MountOptions): void {
   const { authenticator, cfg } = opts;
+  assertTupleEndpointsAllowed(cfg, deps.schema);
   const parseJson = express.json({ limit: cfg.maxBytes });
   const throttle = new DeniedAuditThrottle();
 

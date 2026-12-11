@@ -438,6 +438,56 @@ describe('parseBulkConfig', () => {
   });
 });
 
+describe('tuple link types inside the bulk allowlist', () => {
+  it('refuses a tuple link type that is not in BULK_UPSERT_TYPES, naming the variable', () => {
+    expect(() =>
+      parseBulkConfig({
+        BULK_UPSERT_CLIENT_IDS: 'ct-bridge',
+        BULK_UPSERT_TENANTS: 'ct',
+        BULK_UPSERT_TYPES: 'Invoice,Supplier',
+        BULK_UPSERT_TUPLE_LINK_TYPES: 'BilledBy',
+      }),
+    ).toThrow(/BULK_UPSERT_TUPLE_LINK_TYPES/);
+  });
+
+  function mountWith(cfg: BulkRouteConfig): void {
+    mountBulkUpsertRoute(
+      express(),
+      {
+        storage: new MemoryStorageProvider(),
+        schema: PARSED,
+        auditWriter: new AuditWriter(new MemoryAuditStore()),
+        authorizationService: {
+          writeRelationships: async () => ({ minted: 0, failed: 0 }),
+        } as unknown as BulkDeps['authorizationService'],
+        linkTupleMap: LINK_TUPLE_MAP,
+        rateLimiter: ALLOW_ALL,
+      },
+      { authenticator, isDev: true, cfg },
+    );
+  }
+
+  it('refuses to mount when a tuple link endpoint type is not in BULK_UPSERT_TYPES', () => {
+    const cfg = parseBulkConfig({
+      BULK_UPSERT_CLIENT_IDS: 'ct-bridge',
+      BULK_UPSERT_TENANTS: 'ct',
+      BULK_UPSERT_TYPES: 'Invoice,BilledBy',
+      BULK_UPSERT_TUPLE_LINK_TYPES: 'BilledBy',
+    })!;
+    expect(() => mountWith(cfg)).toThrow(/Supplier/);
+  });
+
+  it('mounts when every tuple link type and both of its endpoint types are allowed', () => {
+    const cfg = parseBulkConfig({
+      BULK_UPSERT_CLIENT_IDS: 'ct-bridge',
+      BULK_UPSERT_TENANTS: 'ct',
+      BULK_UPSERT_TYPES: 'Invoice,Supplier,BilledBy',
+      BULK_UPSERT_TUPLE_LINK_TYPES: 'BilledBy',
+    })!;
+    expect(() => mountWith(cfg)).not.toThrow();
+  });
+});
+
 describe('POST /api/v1/bulk/upsert', () => {
   let h: Harness;
 
@@ -913,7 +963,10 @@ describe('POST /api/v1/bulk/upsert: stage C review fixes', () => {
   });
 
   it('B2 refuses a batch that names a type outside BULK_UPSERT_TYPES with 400 TYPE_NOT_ALLOWED', async () => {
-    const narrow = await startHarness({ cfg: { ...CONFIG, types: ['Invoice'] } });
+    // No tuple link types: with BilledBy listed, its Supplier endpoint would have to be allowed too.
+    const narrow = await startHarness({
+      cfg: { ...CONFIG, types: ['Invoice'], tupleLinkTypes: [] },
+    });
     try {
       const r = await post(
         narrow,
