@@ -22,6 +22,7 @@ import {
   WebhookConfigError,
   assertWebhookUrl,
   parseEnvAllowlist,
+  preflightWebhook,
   resolveBodyTemplate,
   resolveHeaderValue,
   substitutePlaceholders,
@@ -183,6 +184,17 @@ export class SideEffectExecutor implements SideEffectHandler {
       error: lastError,
       ...(configError ? { configError: true } : {}),
     };
+  }
+
+  /**
+   * Checks a side effect's configuration before the action's effects commit
+   * (implements SideEffectHandler.preflight). Only webhooks are checked, and
+   * nothing is sent. Reads the same environment and allow-list as executeWebhook.
+   */
+  preflight(_name: string, type: string, config: Record<string, unknown>): void {
+    if (type !== 'webhook') return;
+    const env = this.config.env ?? process.env;
+    preflightWebhook(config, env, parseEnvAllowlist(env[WEBHOOK_ENV_ALLOWLIST_VAR]));
   }
 
   /**

@@ -14,6 +14,20 @@ import type { HttpClient } from '@openfoundry/actions';
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 
+/**
+ * Releases a response body that nobody reads, so the connection is not held
+ * open. A failed cancel changes nothing: the status is already read, and the
+ * caller's result and retry decision stay the same.
+ */
+async function releaseBody(resp: Response): Promise<void> {
+  if (!resp.body || resp.bodyUsed || resp.body.locked) return;
+  try {
+    await resp.body.cancel();
+  } catch {
+    // Ignored on purpose; see above.
+  }
+}
+
 export function createWebhookHttpClient(fetchImpl: typeof fetch = fetch): HttpClient {
   return {
     async post(url, body, options) {
@@ -34,7 +48,9 @@ export function createWebhookHttpClient(fetchImpl: typeof fetch = fetch): HttpCl
           redirect: 'manual',
           signal: controller.signal,
         });
-        return { status: resp.status };
+        const status = resp.status;
+        await releaseBody(resp);
+        return { status };
       } finally {
         clearTimeout(timeout);
       }

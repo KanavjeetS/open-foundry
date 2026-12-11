@@ -284,9 +284,12 @@ rollback:
     );
 
     expect(result.success).toBe(false);
+    // The caller gets a generic message; the variable name stays in the server log.
     const message = result.errors.map((e) => e.message).join('\n');
-    expect(message).toContain('SECRET_X');
+    expect(message).toContain('webhook configuration error');
+    expect(message).not.toContain('SECRET_X');
     expect(JSON.stringify(result)).not.toContain(SECRET_SENTINEL);
+    expect(captured.lines.join('\n')).toContain('SECRET_X');
     expect(captured.lines.join('\n')).not.toContain(SECRET_SENTINEL);
     expect(httpClient.calls).toHaveLength(0);
   });
@@ -360,7 +363,8 @@ rollback:
     );
 
     expect(result.success).toBe(false);
-    expect(result.errors.map((e) => e.message).join('\n')).toContain('SECRET_X');
+    expect(result.errors.map((e) => e.message).join('\n')).toContain('webhook configuration error');
+    expect(result.errors.map((e) => e.message).join('\n')).not.toContain('SECRET_X');
     expect(httpClient.calls).toHaveLength(0);
     expect(JSON.stringify(result)).not.toContain(SECRET_SENTINEL);
     const logged = captured.lines.join('\n');
@@ -410,4 +414,140 @@ rollback:
       }
     },
   );
+});
+
+// ---------------------------------------------------------------------------
+// Preflight and caller-error hygiene (ct patch 1 follow-ups)
+// ---------------------------------------------------------------------------
+
+/** Two webhooks; the second takes the given config. Built in code (the parser refuses some of these). */
+function twoWebhooks(second: Record<string, unknown>): ActionManifest {
+  return {
+    action: 'HoldInvoice',
+    version: 1,
+    reversible: false,
+    preconditions: [],
+    effects: [],
+    sideEffects: [
+      {
+        name: 'first',
+        type: 'webhook',
+        config: { url: 'https://erp.test/first', body: { of: 'action.id' } },
+      },
+      {
+        name: 'second',
+        type: 'webhook',
+        config: { url: 'https://erp.test/second', body: {}, ...second },
+      },
+    ],
+    rollback: { onSideEffectFailure: 'LOG_AND_CONTINUE' },
+  };
+}
+
+describe('webhook preflight and caller-error hygiene (ct patch 1 follow-ups)', () => {
+  beforeEach(() => {
+    captured.lines.length = 0;
+    vi.stubEnv('WEBHOOK_ENV_ALLOWLIST', 'ACTIONS_TOKEN,ACTIONS_URL');
+    vi.stubEnv('ACTIONS_TOKEN', TOKEN_SENTINEL);
+    vi.stubEnv('ACTIONS_URL', 'https://actions.trust.test');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it.each([
+    ['an unlisted variable', 'NOT_LISTED', 'Bearer ${NOT_LISTED}'],
+    ['an allow-listed variable that is not set', 'UNSET_LISTED', 'Bearer ${UNSET_LISTED}'],
+  ])(
+    'refuses the action before anything commits or sends, when a later webhook names %s',
+    async (_label, name, headerValue) => {
+      vi.stubEnv('NOT_LISTED', SECRET_SENTINEL);
+      vi.stubEnv('WEBHOOK_ENV_ALLOWLIST', 'ACTIONS_TOKEN,ACTIONS_URL,UNSET_LISTED');
+      const httpClient = createRecordingHttpClient(200);
+      const auditWriter = createAuditWriter();
+      const storage = new MemoryStorageProvider();
+      const begin = vi.spyOn(storage, 'beginTransaction');
+      const executor = new ActionExecutor({
+        storage,
+        security: ALLOW_ALL_SECURITY,
+        cel: PASS_CEL,
+        auditWriter,
+        sideEffectHandler: new SideEffectExecutor({ httpClient }),
+      });
+
+      const result = await executor.execute(
+        twoWebhooks({ headers: { Authorization: headerValue } }),
+        PARAMS,
+        ACTOR,
+        ACTION_CTX,
+        EMPTY_SCHEMA,
+      );
+
+      expect(result.success).toBe(false);
+      expect(begin).not.toHaveBeenCalled();
+      expect(httpClient.calls).toHaveLength(0);
+      expect(auditWriter.records).toHaveLength(1);
+      expect((auditWriter.records[0] as { detail: { result: string } }).detail.result).toBe(
+        'denied',
+      );
+      const message = result.errors.map((e) => e.message).join('\n');
+      expect(message).toContain('webhook configuration error');
+      expect(message).not.toContain(name);
+      expect(JSON.stringify(result)).not.toContain(SECRET_SENTINEL);
+      expect(JSON.stringify(auditWriter.records)).not.toContain(SECRET_SENTINEL);
+      expect(captured.lines.join('\n')).toContain(name);
+      expect(captured.lines.join('\n')).not.toContain(SECRET_SENTINEL);
+    },
+  );
+
+  it('sends a valid two-webhook action unchanged', async () => {
+    const httpClient = createRecordingHttpClient(200);
+    const auditWriter = createAuditWriter();
+
+    const result = await buildExecutor(httpClient, auditWriter).execute(
+      twoWebhooks({ headers: { Authorization: 'Bearer ${ACTIONS_TOKEN}' } }),
+      PARAMS,
+      ACTOR,
+      ACTION_CTX,
+      EMPTY_SCHEMA,
+    );
+
+    expect(result.success).toBe(true);
+    expect(httpClient.calls.map((c) => c.url)).toEqual([
+      'https://erp.test/first',
+      'https://erp.test/second',
+    ]);
+    expect(httpClient.calls[1]!.headers!['Authorization']).toBe(`Bearer ${TOKEN_SENTINEL}`);
+    expect(auditWriter.records).toHaveLength(1);
+    expect((auditWriter.records[0] as { detail: { result: string } }).detail.result).toBe(
+      'success',
+    );
+  });
+
+  it('sends a URL segment that looks like a dot-path reference literally', async () => {
+    const url = 'https://erp.test/v1/params.x/invoice.erpName/hold';
+    const manifest: ActionManifest = {
+      action: 'HoldInvoice',
+      version: 1,
+      reversible: false,
+      preconditions: [],
+      effects: [],
+      sideEffects: [{ name: 'literalUrl', type: 'webhook', config: { url, body: {} } }],
+      rollback: { onSideEffectFailure: 'LOG_AND_CONTINUE' },
+    };
+    const httpClient = createRecordingHttpClient(200);
+
+    const result = await buildExecutor(httpClient, createAuditWriter()).execute(
+      manifest,
+      PARAMS,
+      ACTOR,
+      ACTION_CTX,
+      EMPTY_SCHEMA,
+    );
+
+    expect(result.success).toBe(true);
+    expect(httpClient.calls).toHaveLength(1);
+    expect(httpClient.calls[0]!.url).toBe(url);
+  });
 });

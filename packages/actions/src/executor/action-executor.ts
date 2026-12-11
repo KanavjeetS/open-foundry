@@ -276,6 +276,36 @@ export class ActionExecutor {
     }
 
     // ------------------------------------------------------------------
+    // Step 4c: PREFLIGHT — webhook configuration, before anything commits
+    // ------------------------------------------------------------------
+    // A webhook whose URL or headers could not be sent refuses the whole action
+    // here: no effect commits and no webhook is sent. The caller sees a generic
+    // message; the names of the variables are logged and audited, never values.
+    const handler = this.config.sideEffectHandler;
+    if (handler?.preflight && manifest.sideEffects.length > 0) {
+      for (const se of manifest.sideEffects) {
+        try {
+          handler.preflight(se.name, se.type, se.config);
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          logger.warn(
+            { actionId, sideEffect: se.name, error: reason },
+            'Webhook preflight refused the action',
+          );
+          await this.auditDenied(actionId, actor, actionType, reqCtx, reason, {
+            errorCode: 'WEBHOOK_CONFIG_ERROR',
+          });
+          return failResult(actionId, [
+            {
+              code: 'SIDE_EFFECT_FAILURE',
+              message: `Side-effect "${se.name}" failed: webhook configuration error. Nothing was committed.`,
+            },
+          ]);
+        }
+      }
+    }
+
+    // ------------------------------------------------------------------
     // Step 5: EXECUTE — apply effects in manifest order, single txn
     // ------------------------------------------------------------------
     // Capture effect context from resolved variables (spec Section 5.3).
@@ -407,7 +437,7 @@ export class ActionExecutor {
             return failResult(actionId, [
               {
                 code: 'SIDE_EFFECT_FAILURE',
-                message: `Side-effect "${se.name}" failed: ${seResult.error ?? 'unknown error'}. Compensating transaction attempted.`,
+                message: `Side-effect "${se.name}" failed: ${seResult.configError ? 'webhook configuration error' : (seResult.error ?? 'unknown error')}. Compensating transaction attempted.`,
               },
             ]);
           }
@@ -1019,7 +1049,7 @@ export class ActionExecutor {
     opts?: {
       consentDenied?: boolean;
       subjectId?: string;
-      errorCode?: 'PRECONDITION_FAILED' | 'PRECONDITION_EVAL_ERROR';
+      errorCode?: 'PRECONDITION_FAILED' | 'PRECONDITION_EVAL_ERROR' | 'WEBHOOK_CONFIG_ERROR';
       failedPrecondition?: { id: string; message: string };
     },
   ): Promise<void> {

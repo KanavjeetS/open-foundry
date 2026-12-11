@@ -286,6 +286,43 @@ export function assertWebhookUrl(url: string): void {
 }
 
 // ---------------------------------------------------------------------------
+// Preflight (run before any effect commits)
+// ---------------------------------------------------------------------------
+
+/**
+ * Checks the parts of a webhook that do not depend on the action's effects: the
+ * URL with its ${NAME} placeholders, and each header that is not a dot-path
+ * reference. Body references, and header references, are resolved at send time,
+ * after the effects have run. Throws a WebhookConfigError whose message names
+ * variables and never holds a value.
+ */
+export function preflightWebhook(
+  config: Readonly<Record<string, unknown>>,
+  env: Readonly<Record<string, string | undefined>>,
+  allowlist: ReadonlySet<string>,
+): void {
+  const url = config['url'];
+  if (typeof url !== 'string' || url === '') {
+    throw new WebhookConfigError('Webhook url is missing.');
+  }
+  assertWebhookUrl(substitutePlaceholders(url, 'Webhook URL', env, allowlist));
+
+  const headers = config['headers'];
+  if (
+    headers === undefined ||
+    headers === null ||
+    typeof headers !== 'object' ||
+    Array.isArray(headers)
+  ) {
+    return;
+  }
+  for (const [name, value] of Object.entries(headers as Record<string, unknown>)) {
+    if (typeof value === 'string' && isReference(value)) continue;
+    resolveHeaderValue(name, value, {}, env, allowlist);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Parse-time validation
 // ---------------------------------------------------------------------------
 

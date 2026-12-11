@@ -88,6 +88,11 @@ export interface SideEffectHandler {
     context: Record<string, unknown>,
     retries?: number,
   ): Promise<SideEffectResult>;
+  /**
+   * Checks a side effect's configuration before any effect commits. Throws when
+   * the side effect could not be sent as configured. Sends nothing.
+   */
+  preflight?(name: string, type: string, config: Record<string, unknown>): void;
 }
 
 export interface SideEffectResult {
