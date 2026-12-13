@@ -11,6 +11,7 @@ import { Pool } from 'pg';
 import type { PoolConfig } from 'pg';
 import type {
   StorageProvider,
+  ApplySchemaOptions,
   Transaction,
   RequestContext,
   OntologySchema,
@@ -44,6 +45,7 @@ import type { BulkUpsertOperation } from '@openfoundry/spi';
 import { createLogger } from '@openfoundry/observability';
 import { bulkUpsert, mapBatchContention } from './bulk/bulk-upsert.js';
 import { generateDDL } from './schema/index.js';
+import type { Queryable } from './transactions/index.js';
 import { pgIdent, snakeCase, pgIndexMethod, physicalName, assertDistinctPhysicalNames } from './schema/type-mapping.js';
 import { planColumns, reconcileColumns } from './schema/ddl-reconcile.js';
 import {
@@ -189,6 +191,18 @@ export function indexNames(type: string, field: string, kind: 'unique' | string)
   return [`${head.subarray(0, end).toString('utf8')}_${hash}`, base];
 }
 
+/**
+ * Checksum of the ontology DDL, as the migration ledger records it. Its parts
+ * and formula are fixed: changing them would fail every existing ledger.
+ */
+function ddlChecksum(ddl: ReturnType<typeof generateDDL>): string {
+  const checksumParts = [
+    ...ddl.audit, ...ddl.lineage,
+    ...ddl.objectTables, ...ddl.linkTables, ...ddl.graph,
+  ];
+  return createHash('sha256').update(checksumParts.join('\n')).digest('hex').slice(0, 16);
+}
+
 export class PostgresStorageProvider implements StorageProvider {
   private _pool: Pool;
   private _dataSchema: string;
@@ -241,7 +255,8 @@ export class PostgresStorageProvider implements StorageProvider {
 
   // ─── Schema ───
 
-  async applySchema(_ctx: RequestContext, schema: OntologySchema): Promise<MigrationResult> {
+  async applySchema(_ctx: RequestContext, schema: OntologySchema, options?: ApplySchemaOptions): Promise<MigrationResult> {
+    if (options?.autoVersion) return this._applySchemaAutoVersion(schema);
     const fromVersion = this._currentSchemaVersion;
     const ddl = generateDDL(schema, { dataSchema: this._dataSchema });
 
@@ -257,12 +272,7 @@ export class PostgresStorageProvider implements StorageProvider {
     // Compute DDL checksum from ontology-specific DDL only.
     // Platform DDL (consent) is excluded because it's applied idempotently
     // and wasn't part of earlier schema versions' checksums.
-    const checksumParts = [
-      ...ddl.audit, ...ddl.lineage,
-      ...ddl.objectTables, ...ddl.linkTables, ...ddl.graph,
-    ];
-    const ddlText = checksumParts.join('\n');
-    const checksum = createHash('sha256').update(ddlText).digest('hex').slice(0, 16);
+    const checksum = ddlChecksum(ddl);
 
     // Check if this version is already applied (cheap check before acquiring lock)
     const existing = await this._pool.query(
@@ -400,6 +410,139 @@ export class PostgresStorageProvider implements StorageProvider {
       toVersion: schema.version,
       appliedAt: now,
     };
+  }
+
+  /**
+   * applySchema with `autoVersion` (patch 7, D4). The version comes from the
+   * checksum of this schema's DDL, under the migration lock:
+   *
+   * - the latest ledger row has the same checksum: no new version, and the
+   *   already-applied path runs (consent DDL, missing columns);
+   * - otherwise (different, no rows, or a NULL checksum): the next version,
+   *   with the DDL path of the explicit call, and the uniqueness the schema no
+   *   longer declares is dropped (see _dropRelaxedUniqueIndexes).
+   *
+   * The cheap check runs outside the lock. The locked path re-reads the latest
+   * row, so two pods booting the same schema record one version and both get it.
+   */
+  private async _applySchemaAutoVersion(schema: OntologySchema): Promise<MigrationResult> {
+    const ddl = generateDDL(schema, { dataSchema: this._dataSchema });
+    const ledger = `${pgIdent(this._dataSchema)}."_schema_migrations"`;
+    await this._ensureLedger(ledger);
+    const checksum = ddlChecksum(ddl);
+
+    const latest = await this._latestLedgerRow(this._pool, ledger);
+    if (latest?.checksum && latest.checksum === checksum) {
+      for (const stmt of ddl.consent) await this._pool.query(stmt);
+      if ((await planColumns(this._pool, schema, this._dataSchema)).length === 0) {
+        return this._recordAutoVersion(schema, latest.version, latest.version);
+      }
+    }
+
+    const client = await this._pool.connect();
+    let broken = false;
+    let chosen: { version: number; fromVersion: number } | undefined;
+    try {
+      await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+      await client.query('SELECT pg_advisory_xact_lock($1)', [0x4F46]);
+
+      const top = await this._latestLedgerRow(client, ledger);
+      const fromVersion = top?.version ?? 0;
+      if (top?.checksum && top.checksum === checksum) {
+        // Another pod (or an earlier start) recorded this schema: no new version.
+        for (const stmt of ddl.consent) await client.query(stmt);
+        await reconcileColumns(client, schema, this._dataSchema);
+        await client.query('COMMIT');
+        chosen = { version: top.version, fromVersion };
+      } else {
+        const version = fromVersion + 1;
+        assertDistinctPhysicalNames(schema);
+        for (const stmt of ddl.consent) await client.query(stmt);
+        await reconcileColumns(client, schema, this._dataSchema);
+        await this._dropRelaxedUniqueIndexes(client, schema);
+        for (const stmt of ddl.all) await client.query(stmt);
+        await client.query(
+          `INSERT INTO ${ledger} (version, checksum) VALUES ($1, $2)`,
+          [version, checksum],
+        );
+        await client.query('COMMIT');
+        chosen = { version, fromVersion };
+      }
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        broken = true;
+      }
+      throw err;
+    } finally {
+      // The graph DDL leaves search_path changed on the session: reset it before
+      // the connection returns to the pool (see the explicit path).
+      if (!broken) {
+        try {
+          await client.query('RESET search_path');
+        } catch {
+          broken = true;
+        }
+      }
+      client.release(broken);
+    }
+    if (!chosen) throw new Error('applySchema: no schema version was chosen');
+    return this._recordAutoVersion(schema, chosen.version, chosen.fromVersion);
+  }
+
+  private _recordAutoVersion(schema: OntologySchema, version: number, fromVersion: number): MigrationResult {
+    if (version !== fromVersion) logger.info({ version, fromVersion }, 'Recorded a new storage schema version');
+    this._currentSchemaVersion = version;
+    this._schemas.set(version, { ...schema, version });
+    return { success: true, fromVersion, toVersion: version, appliedAt: new Date().toISOString() as DateTime };
+  }
+
+  /** The ledger's latest row (highest version), if any. */
+  private async _latestLedgerRow(
+    q: Queryable,
+    ledger: string,
+  ): Promise<{ version: number; checksum: string | null } | undefined> {
+    const r = await q.query<{ version: number; checksum: string | null }>(
+      `SELECT version, checksum FROM ${ledger} ORDER BY version DESC LIMIT 1`,
+    );
+    return r.rows[0];
+  }
+
+  /**
+   * Drops the uniqueness a schema change has removed (patch 7, section 7.5): a
+   * `uq_` index on a declared object table whose field the new schema no longer
+   * declares unique. Only indexes named as the DDL names them are dropped: the
+   * single-column form of ensureIndex and the (_tenant_id, column) form of the
+   * DDL. Nothing else is touched. Dropping uniqueness loses no data.
+   */
+  private async _dropRelaxedUniqueIndexes(q: Queryable, schema: OntologySchema): Promise<void> {
+    for (const type of schema.objectTypes) {
+      const table = physicalName(snakeCase(type.name));
+      const stillUnique = new Set((type.indexes ?? []).filter((i) => i.unique).map((i) => snakeCase(i.field)));
+      const found = await q.query<{ name: string; natts: number; first: string | null; last: string | null }>(
+        `SELECT i.relname AS name, x.indnatts AS natts,
+                (SELECT a.attname FROM pg_attribute a WHERE a.attrelid = t.oid AND a.attnum = x.indkey[0]) AS first,
+                (SELECT a.attname FROM pg_attribute a WHERE a.attrelid = t.oid AND a.attnum = x.indkey[x.indnatts - 1]) AS last
+           FROM pg_index x
+           JOIN pg_class i ON i.oid = x.indexrelid
+           JOIN pg_class t ON t.oid = x.indrelid
+          WHERE t.relnamespace = to_regnamespace($1) AND t.relname = $2
+            AND x.indisunique AND NOT x.indisprimary
+            AND x.indexprs IS NULL AND x.indpred IS NULL`,
+        [pgIdent(this._dataSchema), table],
+      );
+      for (const idx of found.rows) {
+        const sharedKey = idx.natts === 2 && idx.first === '_tenant_id';
+        if (idx.natts !== 1 && !sharedKey) continue;
+        const column = idx.last;
+        if (!column || stillUnique.has(column)) continue;
+        // The name the DDL gives this column's unique index, cut as PostgreSQL cuts it.
+        if (!indexNames(type.name, column, 'unique').map(physicalName).includes(idx.name)) continue;
+        await q.query(`DROP INDEX ${pgIdent(this._dataSchema)}.${pgIdent(idx.name)}`);
+        logger.info({ type: type.name, field: column }, 'Dropped a unique index the schema no longer declares');
+      }
+    }
   }
 
   /**

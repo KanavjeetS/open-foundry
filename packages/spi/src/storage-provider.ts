@@ -32,9 +32,23 @@ import type {
 } from './ontology.js';
 import type { Transaction } from './transaction.js';
 
+/**
+ * Options for applySchema.
+ *
+ * `autoVersion: true`: the provider ignores `schema.version` and chooses the
+ * version itself from the schema (the storage's own rule, e.g. the checksum of
+ * the DDL it applies). The chosen version is returned in `toVersion`, and
+ * `getSchema()` answers for it. `fromVersion` is then the version storage held
+ * before the call (0 when none), so `toVersion !== fromVersion` means this call
+ * recorded a new version. Without options, behaviour is unchanged.
+ */
+export interface ApplySchemaOptions {
+  autoVersion?: boolean;
+}
+
 export interface StorageProvider {
   // ─── Schema ───
-  applySchema(ctx: RequestContext, schema: OntologySchema): Promise<MigrationResult>;
+  applySchema(ctx: RequestContext, schema: OntologySchema, options?: ApplySchemaOptions): Promise<MigrationResult>;
   getSchema(ctx: RequestContext, version?: number): Promise<OntologySchema>;
 
   // ─── Objects ───

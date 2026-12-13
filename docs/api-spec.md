@@ -250,6 +250,17 @@ Guidance for the `ct-bridge` client in the realm used by the platform:
   `BULK_UPSERT_TYPES=<the pack's object and link types the bridge writes>`,
   `BULK_UPSERT_TUPLE_LINK_TYPES=<the link types that mint tuples>`, `BULK_UPSERT_ROLE=bridge`.
 
+## Storage schema version
+
+Boot applies the pack with `applySchema(ctx, schema, { autoVersion: true })`. The storage
+chooses the version from the checksum of the DDL it applies, under its migration lock: the same
+DDL as the latest recorded version is no new version; any other DDL takes the next version
+(`max + 1`). The chosen version is returned as `toVersion`, and the server logs
+`Storage schema version N (new|unchanged)`. A changed pack therefore starts on an existing
+database. Where a unique field is no longer declared unique, the Postgres provider also drops
+the `uq_` index it created for that field in the new-version path. Without options, `applySchema`
+keeps the explicit `schema.version` and refuses a version whose DDL checksum differs.
+
 ## Versioning
 
 Released spec metadata is stamped with the platform version from the root

@@ -34,6 +34,7 @@ import { GraphQLError } from 'graphql';
 import { expressMiddleware } from '@as-integrations/express5';
 import { ApolloServerPluginDrainHttpServer } from '@apollo/server/plugin/drainHttpServer';
 import { MemoryStorageProvider } from '@openfoundry/storage-memory';
+import { applyStorageSchema } from './storage-schema-version.js';
 import {
   PostgresStorageProvider,
   PostgresAuditStore,
@@ -261,9 +262,11 @@ async function main(): Promise<void> {
     logger.warn('WARNING: No object types loaded — check DOMAIN_PACKS configuration.');
   }
 
-  // Apply schema to storage (creates tables/indexes in Postgres, registers types in memory)
+  // Apply schema to storage (creates tables/indexes in Postgres, registers types in memory).
+  // Storage chooses the schema version from the DDL it applies (patch 7).
   const bootCtx: RequestContext = { tenantId: 'system', actorId: 'boot' };
-  await storage.applySchema(bootCtx, spiSchema);
+  const applied = await applyStorageSchema(storage, bootCtx, spiSchema);
+  logger.info(`Storage schema version ${applied.version} (${applied.created ? 'new' : 'unchanged'})`);
 
   // Tenant for bootstrap seed data. Defaults to 'system' (isolated from ordinary
   // request tenants); set SEED_TENANT to the request tenant (e.g. 'default') when

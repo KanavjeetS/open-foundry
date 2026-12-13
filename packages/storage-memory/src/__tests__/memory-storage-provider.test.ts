@@ -1303,4 +1303,93 @@ describe('MemoryStorageProvider', () => {
       }
     });
   });
+
+  describe('applySchema autoVersion', () => {
+    const auto = { autoVersion: true } as const;
+    const itemA = (): OntologySchema =>
+      ({
+        version: 1,
+        objectTypes: [{ name: 'Item', properties: [{ name: 'name', type: 'string' }] }],
+        linkTypes: [],
+      }) as OntologySchema;
+    const itemB = (): OntologySchema =>
+      ({
+        version: 1,
+        objectTypes: [
+          {
+            name: 'Item',
+            properties: [
+              { name: 'name', type: 'string' },
+              { name: 'colour', type: 'string' },
+            ],
+          },
+        ],
+        linkTypes: [],
+      }) as OntologySchema;
+
+    it('V1: an empty storage takes version 1', async () => {
+      const p = new MemoryStorageProvider();
+      await expect(p.applySchema(tenantA, itemA(), auto)).resolves.toMatchObject({
+        success: true,
+        fromVersion: 0,
+        toVersion: 1,
+      });
+    });
+
+    it('V2: the same schema again keeps version 1 and records no new version', async () => {
+      const p = new MemoryStorageProvider();
+      await p.applySchema(tenantA, itemA(), auto);
+      await expect(p.applySchema(tenantA, itemA(), auto)).resolves.toMatchObject({
+        fromVersion: 1,
+        toVersion: 1,
+      });
+      await expect(p.getSchema(tenantA, 2)).rejects.toThrow();
+    });
+
+    it('V3: a changed schema takes the next version, and getSchema returns it', async () => {
+      const p = new MemoryStorageProvider();
+      await p.applySchema(tenantA, itemA(), auto);
+      await expect(p.applySchema(tenantA, itemB(), auto)).resolves.toMatchObject({
+        fromVersion: 1,
+        toVersion: 2,
+      });
+      const current = await p.getSchema(tenantA);
+      expect(current.version).toBe(2);
+      expect(current.objectTypes[0]!.properties.map((x) => x.name)).toContain('colour');
+    });
+
+    it('V3b: objects written before a property was added read it back as null', async () => {
+      const p = new MemoryStorageProvider();
+      await p.applySchema(tenantA, itemA(), auto);
+      const made = await p.createObject(tenantA, 'Item', { name: 'kept' });
+      await p.applySchema(tenantA, itemB(), auto);
+      const back = await p.getObject(tenantA, 'Item', made._id);
+      expect(back).toMatchObject({ name: 'kept' });
+      expect((back as Record<string, unknown>)['colour'] ?? null).toBeNull();
+    });
+
+    it('V6: reverting to an earlier schema takes a new version', async () => {
+      const p = new MemoryStorageProvider();
+      await p.applySchema(tenantA, itemA(), auto);
+      await p.applySchema(tenantA, itemB(), auto);
+      await expect(p.applySchema(tenantA, itemA(), auto)).resolves.toMatchObject({ toVersion: 3 });
+    });
+
+    it('autoVersion ignores the version the caller passes', async () => {
+      const p = new MemoryStorageProvider();
+      await expect(
+        p.applySchema(tenantA, { ...itemA(), version: 42 }, auto),
+      ).resolves.toMatchObject({
+        toVersion: 1,
+      });
+    });
+
+    it('without options the given schema.version is used, as before', async () => {
+      const p = new MemoryStorageProvider();
+      await expect(p.applySchema(tenantA, { ...itemA(), version: 7 })).resolves.toMatchObject({
+        toVersion: 7,
+      });
+      await expect(p.getSchema(tenantA, 7)).resolves.toMatchObject({ version: 7 });
+    });
+  });
 });

@@ -8,6 +8,7 @@
 import { createHash } from 'node:crypto';
 import type {
   StorageProvider,
+  ApplySchemaOptions,
   Transaction,
   RequestContext,
   OntologySchema,
@@ -99,6 +100,18 @@ function stableJson(value: unknown): string {
     return v;
   };
   return JSON.stringify(sorted(value ?? null));
+}
+
+/**
+ * Identity of a schema for version choice (patch 7): sha256 of its stable JSON
+ * without `version`, with objectTypes and linkTypes sorted by name.
+ */
+function schemaHash(schema: OntologySchema): string {
+  const byName = <T extends { name: string }>(list: readonly T[] | undefined): T[] | undefined =>
+    list ? [...list].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) : undefined;
+  const { version: _version, ...rest } = schema;
+  const canonical = { ...rest, objectTypes: byName(rest.objectTypes), linkTypes: byName(rest.linkTypes) };
+  return createHash('sha256').update(stableJson(canonical)).digest('hex');
 }
 
 /** An own property's value, or null when unset. */
@@ -332,6 +345,8 @@ export class MemoryStorageProvider implements StorageProvider {
   private _versionHistory = new Map<string, OntologyObject[]>();
   /** version -> OntologySchema */
   private _schemas = new Map<number, OntologySchema>();
+  /** version -> schemaHash of the schema recorded under it (patch 7) */
+  private _schemaHashes = new Map<number, string>();
   private _currentSchemaVersion = 0;
   /** idempotencyKey -> BulkMutationResult */
   private _idempotencyCache = new Map<string, BulkMutationResult>();
@@ -664,10 +679,29 @@ export class MemoryStorageProvider implements StorageProvider {
 
   // ─── Schema ───
 
-  async applySchema(_ctx: RequestContext, schema: OntologySchema): Promise<MigrationResult> {
-    const fromVersion = this._currentSchemaVersion;
+  async applySchema(_ctx: RequestContext, schema: OntologySchema, options?: ApplySchemaOptions): Promise<MigrationResult> {
+    if (options?.autoVersion) {
+      // Same rule as the Postgres provider: the latest version is kept when its
+      // schema is the same; any other schema takes the next version.
+      const latest = this._latestSchemaVersion();
+      const same = latest > 0 && this._schemaHashes.get(latest) === schemaHash(schema);
+      return this._installSchema({ ...schema, version: same ? latest : latest + 1 }, latest);
+    }
+    return this._installSchema(schema, this._currentSchemaVersion);
+  }
+
+  /** The highest version recorded, 0 when none. */
+  private _latestSchemaVersion(): number {
+    let latest = 0;
+    for (const v of this._schemaHashes.keys()) if (v > latest) latest = v;
+    return latest;
+  }
+
+  /** Make `schema` (with its version) the current one; declared properties read back as null on old records. */
+  private _installSchema(schema: OntologySchema, fromVersion: number): MigrationResult {
     this._currentSchemaVersion = schema.version;
     this._schemas.set(schema.version, clone(schema));
+    this._schemaHashes.set(schema.version, schemaHash(schema));
     // A newly declared property reads back on records that predate it as an
     // added Postgres column does: its default on current objects (Postgres
     // fills existing rows with it), null in their history and on links.

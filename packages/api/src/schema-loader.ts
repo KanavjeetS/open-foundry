@@ -791,6 +791,9 @@ function convertLinkType(linkType: LinkType): LinkTypeDefinition {
 
 /**
  * Convert a ParsedSchema to an OntologySchema suitable for storage.applySchema().
+ *
+ * `version: 1` is a placeholder. Boot applies with `autoVersion` (see
+ * storage-schema-version.ts), so the storage chooses the version.
  */
 export function toOntologySchema(parsed: ParsedSchema): OntologySchema {
   return {

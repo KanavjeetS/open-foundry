@@ -58,7 +58,7 @@ export type {
 export type { Transaction } from './transaction.js';
 
 // Storage Provider (Section 3.1)
-export type { StorageProvider } from './storage-provider.js';
+export type { StorageProvider, ApplySchemaOptions } from './storage-provider.js';
 
 // CloudEvents (Section 4.2)
 export type { CloudEvent, CloudEventType } from './events.js';
