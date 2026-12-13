@@ -16,7 +16,7 @@ import type {
   OntologyLink,
   BulkUpsertCounts,
   BulkCreatedLink,
-  BulkUpsertOperation,
+  BulkOperation,
   FilterExpression,
   FieldPredicate,
   LogicalPredicate,
@@ -53,7 +53,12 @@ import {
   OpenFoundryError,
   assertUpsertBatch,
   assertUpsertOperationShape,
+  assertDeleteOperationShape,
   bulkOperationError,
+  cascadeLimitError,
+  deriveLinkKey,
+  isUpsertOperation,
+  BULK_MAX_CASCADED_LINKS,
 } from '@openfoundry/spi';
 
 // ---------------------------------------------------------------------------
@@ -124,9 +129,6 @@ function valueOf(rec: object, name: string): unknown {
  * characters of sha256(type NUL from NUL to). The Postgres provider computes
  * the same key; the conformance suite pins the format.
  */
-function deriveLinkKey(linkType: string, fromId: string, toId: string): string {
-  return `lk:${createHash('sha256').update(`${linkType}\u0000${fromId}\u0000${toId}`).digest('hex').slice(0, 32)}`;
-}
 
 // ---------------------------------------------------------------------------
 // Filter evaluation
@@ -166,11 +168,16 @@ function evaluateFieldPredicate(obj: Record<string, unknown>, pred: FieldPredica
     case 'lte':
       return typeof val === 'number' && typeof pred.value === 'number' && val <= pred.value;
     case 'in':
-      return Array.isArray(pred.value) && (pred.value as unknown[]).some((v) => (v === undefined ? null : v) === val);
+      return (
+        Array.isArray(pred.value) &&
+        (pred.value as unknown[]).some((v) => (v === undefined ? null : v) === val)
+      );
     case 'contains':
       return typeof val === 'string' && typeof pred.value === 'string' && val.includes(pred.value);
     case 'startsWith':
-      return typeof val === 'string' && typeof pred.value === 'string' && val.startsWith(pred.value);
+      return (
+        typeof val === 'string' && typeof pred.value === 'string' && val.startsWith(pred.value)
+      );
     case 'exists':
       return pred.value ? val !== undefined && val !== null : val === undefined || val === null;
     default:
@@ -1035,76 +1042,182 @@ export class MemoryStorageProvider implements StorageProvider {
   }
 
   /**
-   * Atomic bulk upsert. Every operation is checked and staged before any state
-   * changes, so a failure throws with nothing written. The objects of the batch
-   * are live for link endpoints wherever their operation sits.
+   * Atomic bulk batch: upserts, soft deletes, link deletes and re-targets. Every
+   * operation is checked and staged in local maps before any state changes, so a
+   * failure throws with nothing written. The phases run in the fixed order of
+   * spec 4b.3: object upserts; explicit link deletes; object deletes, each with
+   * the cascade of its live links; link upserts, each after its re-target.
+   * deletedLinks lists the explicit deletes, then the cascades, then the replaced
+   * links, each group by link type and key. Postgres matches this order.
    * @internal
    */
-  _doBulkUpsert(ctx: RequestContext, ops: BulkUpsertOperation[], compareProperty: string | undefined): BulkMutationResult {
+  _doBulkUpsert(
+    ctx: RequestContext,
+    ops: BulkOperation[],
+    compareProperty: string | undefined,
+  ): BulkMutationResult {
     const schema = this._guardSchema();
     const declared = (kind: 'object' | 'link', type: string): string[] => {
       const types: Array<{ name: string; properties?: Array<{ name: string }> }> =
         kind === 'object' ? (schema?.objectTypes ?? []) : (schema?.linkTypes ?? []);
       return (types.find((t) => t.name === type)?.properties ?? []).map((p) => p.name);
     };
+    const linkDef = (name: string) => schema?.linkTypes.find((t) => t.name === name);
+    const byKey = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
     const ts = now();
+    const hasDeletes = ops.some((op) => op.type === 'deleteObject' || op.type === 'deleteLink');
     const objectCounts: BulkUpsertCounts = { created: 0, updated: 0, unchanged: 0 };
     const linkCounts: BulkUpsertCounts = { created: 0, updated: 0, unchanged: 0 };
+    if (hasDeletes) {
+      objectCounts.deleted = 0;
+      linkCounts.deleted = 0;
+    }
     const createdLinks: BulkCreatedLink[] = [];
+    const deletedLinks: BulkCreatedLink[] = [];
+    const linkRow = (row: OntologyLink): BulkCreatedLink => ({
+      linkType: row._type,
+      linkId: row._id,
+      fromId: row._fromId,
+      toId: row._toId,
+    });
 
     // 1. Shape, declarations and duplicate keys. Nothing is read from state.
     const seen = new Set<string>();
+    const retarget = new Map<string, boolean>(); // `${linkType}|${fromId}` -> a re-target seen
     ops.forEach((op, index) => {
-      assertUpsertOperationShape(op, index);
       let key: string;
-      if (op.type === 'upsertObject') {
-        const def = schema?.objectTypes.find((t) => t.name === op.objectType);
-        if (!def) {
-          throw bulkOperationError(index, 'TYPE_NOT_FOUND', 'not_found', `Object type ${op.objectType} is not declared in the schema`);
-        }
-        const names = declared('object', op.objectType);
-        if (compareProperty !== undefined && !names.includes(compareProperty)) {
-          throw bulkOperationError(index, 'VALIDATION_ERROR', 'validation', `compareProperty is not a declared property of ${op.objectType}`);
-        }
-        for (const name of Object.keys(op.properties)) {
-          if (!names.includes(name)) {
-            throw bulkOperationError(index, 'UNKNOWN_PROPERTY', 'validation', `Object type ${op.objectType} has no property ${name}`);
+      if (isUpsertOperation(op)) {
+        assertUpsertOperationShape(op, index);
+        if (op.type === 'upsertObject') {
+          const def = schema?.objectTypes.find((t) => t.name === op.objectType);
+          if (!def) {
+            throw bulkOperationError(
+              index,
+              'TYPE_NOT_FOUND',
+              'not_found',
+              `Object type ${op.objectType} is not declared in the schema`,
+            );
           }
-        }
-        // A required property is always sent; with compareProperty, every object carries it.
-        const absent = (name: string): boolean =>
-          op.properties[name] === undefined || op.properties[name] === null;
-        for (const p of def.properties ?? []) {
-          if (p.required && absent(p.name)) {
+          const names = declared('object', op.objectType);
+          if (compareProperty !== undefined && !names.includes(compareProperty)) {
             throw bulkOperationError(
               index,
               'VALIDATION_ERROR',
               'validation',
-              `Object type ${op.objectType} requires property ${p.name}`,
+              `compareProperty is not a declared property of ${op.objectType}`,
             );
           }
+          for (const name of Object.keys(op.properties)) {
+            if (!names.includes(name)) {
+              throw bulkOperationError(
+                index,
+                'UNKNOWN_PROPERTY',
+                'validation',
+                `Object type ${op.objectType} has no property ${name}`,
+              );
+            }
+          }
+          // A required property is always sent; with compareProperty, every object carries it.
+          const absent = (name: string): boolean =>
+            op.properties[name] === undefined || op.properties[name] === null;
+          for (const p of def.properties ?? []) {
+            if (p.required && absent(p.name)) {
+              throw bulkOperationError(
+                index,
+                'VALIDATION_ERROR',
+                'validation',
+                `Object type ${op.objectType} requires property ${p.name}`,
+              );
+            }
+          }
+          if (compareProperty !== undefined && absent(compareProperty)) {
+            throw bulkOperationError(
+              index,
+              'VALIDATION_ERROR',
+              'validation',
+              `Every object in an upsert batch must carry ${compareProperty}`,
+            );
+          }
+          key = `o|${op.objectType}:${op.id}`;
+        } else {
+          const def = linkDef(op.linkType);
+          if (!def) {
+            throw bulkOperationError(
+              index,
+              'TYPE_NOT_FOUND',
+              'not_found',
+              `Link type ${op.linkType} is not declared in the schema`,
+            );
+          }
+          if (op.replaceExisting === true && def.cardinality !== 'MANY_TO_ONE') {
+            throw bulkOperationError(
+              index,
+              'VALIDATION_ERROR',
+              'validation',
+              `replaceExisting applies only to a MANY_TO_ONE link type`,
+            );
+          }
+          const names = declared('link', op.linkType);
+          for (const name of Object.keys(op.properties ?? {})) {
+            if (!names.includes(name)) {
+              throw bulkOperationError(
+                index,
+                'UNKNOWN_PROPERTY',
+                'validation',
+                `Link type ${op.linkType} has no property ${name}`,
+              );
+            }
+          }
+          key = `l|${op.linkType}:${op.id ?? deriveLinkKey(op.linkType, op.fromId, op.toId)}`;
+          const group = `${op.linkType}|${op.fromId}`;
+          const replace = op.replaceExisting === true;
+          if (retarget.has(group) && (replace || retarget.get(group) === true)) {
+            throw bulkOperationError(
+              index,
+              'VALIDATION_ERROR',
+              'validation',
+              `Operation ${index}: two operations of ${op.linkType} from one object, one of them a re-target`,
+            );
+          }
+          retarget.set(group, retarget.get(group) === true || replace);
         }
-        if (compareProperty !== undefined && absent(compareProperty)) {
+      } else if (op.type === 'deleteObject') {
+        if (op.mode === 'hard') {
           throw bulkOperationError(
             index,
             'VALIDATION_ERROR',
             'validation',
-            `Every object in an upsert batch must carry ${compareProperty}`,
+            'A hard delete is not part of an atomic batch',
+          );
+        }
+        assertDeleteOperationShape(op, index);
+        if (!schema?.objectTypes.some((t) => t.name === op.objectType)) {
+          throw bulkOperationError(
+            index,
+            'TYPE_NOT_FOUND',
+            'not_found',
+            `Object type ${op.objectType} is not declared in the schema`,
           );
         }
         key = `o|${op.objectType}:${op.id}`;
+      } else if (op.type === 'deleteLink') {
+        assertDeleteOperationShape(op, index);
+        if (!linkDef(op.linkType)) {
+          throw bulkOperationError(
+            index,
+            'TYPE_NOT_FOUND',
+            'not_found',
+            `Link type ${op.linkType} is not declared in the schema`,
+          );
+        }
+        key = `l|${op.linkType}:${op.id}`;
       } else {
-        const def = schema?.linkTypes.find((t) => t.name === op.linkType);
-        if (!def) {
-          throw bulkOperationError(index, 'TYPE_NOT_FOUND', 'not_found', `Link type ${op.linkType} is not declared in the schema`);
-        }
-        const names = declared('link', op.linkType);
-        for (const name of Object.keys(op.properties ?? {})) {
-          if (!names.includes(name)) {
-            throw bulkOperationError(index, 'UNKNOWN_PROPERTY', 'validation', `Link type ${op.linkType} has no property ${name}`);
-          }
-        }
-        key = `l|${op.linkType}:${op.id ?? deriveLinkKey(op.linkType, op.fromId, op.toId)}`;
+        throw bulkOperationError(
+          index,
+          'VALIDATION_ERROR',
+          'validation',
+          'An atomic batch may hold only upsert, deleteLink and soft deleteObject operations',
+        );
       }
       if (seen.has(key)) {
         throw bulkOperationError(index, 'VALIDATION_ERROR', 'validation', `Operation ${index} repeats a key already in this batch`);
@@ -1112,7 +1225,7 @@ export class MemoryStorageProvider implements StorageProvider {
       seen.add(key);
     });
 
-    // 2. Objects: staged rows, and the set of keys this batch makes live.
+    // 2. Object upserts: staged rows, and the set of keys this batch makes live.
     const batchObjects = new Set<string>();
     const objectWrites = new Map<string, OntologyObject>();
     ops.forEach((op, index) => {
@@ -1123,7 +1236,8 @@ export class MemoryStorageProvider implements StorageProvider {
         throw bulkOperationError(index, 'ID_CONFLICT', 'conflict', `Operation ${index}: ${op.objectType} id is already in use`);
       }
       const names = declared('object', op.objectType);
-      const incoming = (name: string): unknown => (Object.hasOwn(op.properties, name) ? op.properties[name] ?? null : null);
+      const incoming = (name: string): unknown =>
+        Object.hasOwn(op.properties, name) ? (op.properties[name] ?? null) : null;
       const unchanged =
         existing !== undefined &&
         existing._deletedAt === undefined &&
@@ -1148,26 +1262,126 @@ export class MemoryStorageProvider implements StorageProvider {
       objectWrites.set(key, row);
     });
 
-    // 3. Links: endpoints, key conflicts, staged rows.
+    // 3. Explicit link deletes, by link type then key. A delete of an absent or
+    // deleted link is unchanged; no endpoint check, so a dead endpoint still allows it.
+    const stagedLinks = new Map<string, OntologyLink>(); // fullKey -> the row to write
+    const linkDeleteOps = ops
+      .filter(
+        (op): op is Extract<BulkOperation, { type: 'deleteLink' }> => op.type === 'deleteLink',
+      )
+      .sort((a, b) => byKey(`${a.linkType}\u0000${a.id}`, `${b.linkType}\u0000${b.id}`));
+    for (const op of linkDeleteOps) {
+      const fullKey = `${op.linkType}:${op.id}`;
+      const existing = this._links.get(fullKey);
+      if (!existing || existing._tenantId !== ctx.tenantId || existing._deletedAt) {
+        linkCounts.unchanged++;
+        continue;
+      }
+      stagedLinks.set(fullKey, {
+        ...existing,
+        _deletedAt: ts,
+        _version: existing._version + 1,
+        _updatedAt: ts,
+      });
+      linkCounts.deleted = (linkCounts.deleted ?? 0) + 1;
+      deletedLinks.push(linkRow(existing));
+    }
+
+    // 4. Object deletes, by type then id. Each live object's live links are
+    // cascaded: every link of a declared link type with it as an endpoint.
+    const deletedObjects = new Map<string, OntologyObject>();
+    const objectDeleteOps = ops
+      .filter(
+        (op): op is Extract<BulkOperation, { type: 'deleteObject' }> => op.type === 'deleteObject',
+      )
+      .sort((a, b) => byKey(`${a.objectType}\u0000${a.id}`, `${b.objectType}\u0000${b.id}`));
+    for (const op of objectDeleteOps) {
+      const key = `${op.objectType}:${op.id}`;
+      const existing = this._objects.get(key);
+      if (!existing || existing._tenantId !== ctx.tenantId || existing._deletedAt) {
+        objectCounts.unchanged++;
+        continue;
+      }
+      deletedObjects.set(key, {
+        ...existing,
+        _deletedAt: ts,
+        _version: existing._version + 1,
+        _updatedAt: ts,
+      });
+      objectCounts.deleted = (objectCounts.deleted ?? 0) + 1;
+    }
+    const cascaded: OntologyLink[] = [];
+    if (deletedObjects.size > 0) {
+      for (const [key, link] of this._links) {
+        if (link._tenantId !== ctx.tenantId || link._deletedAt || stagedLinks.has(key)) continue;
+        const def = linkDef(link._type); // a link type the schema no longer declares is not touched
+        if (!def) continue;
+        if (
+          !deletedObjects.has(`${def.fromType}:${link._fromId}`) &&
+          !deletedObjects.has(`${def.toType}:${link._toId}`)
+        ) {
+          continue;
+        }
+        cascaded.push(link);
+      }
+    }
+    if (cascaded.length > BULK_MAX_CASCADED_LINKS) throw cascadeLimitError(cascaded.length);
+    cascaded.sort((a, b) => byKey(`${a._type}\u0000${a._id}`, `${b._type}\u0000${b._id}`));
+    for (const link of cascaded) {
+      const row: OntologyLink = {
+        ...link,
+        _deletedAt: ts,
+        _version: link._version + 1,
+        _updatedAt: ts,
+      };
+      stagedLinks.set(`${link._type}:${link._id}`, row);
+      deletedLinks.push(linkRow(row));
+    }
+    const linksCascaded = cascaded.length;
+
+    // 5. Link upserts, in operation order. A re-target stages the replaced links
+    // first; then the endpoints, the key and the upsert, as before.
     const liveObject = (type: string, id: string): boolean => {
       const key = `${type}:${id}`;
+      if (deletedObjects.has(key)) return false;
       if (batchObjects.has(key)) return true;
       const obj = this._objects.get(key);
       return obj !== undefined && obj._tenantId === ctx.tenantId && obj._deletedAt === undefined;
     };
     const linkWrites = new Map<string, OntologyLink>();
-    const batchLinks: Array<{ index: number; linkType: string; fullKey: string; fromId: string; toId: string }> = [];
+    const batchLinks: Array<{
+      index: number;
+      linkType: string;
+      fullKey: string;
+      fromId: string;
+      toId: string;
+    }> = [];
     const missing: number[] = [];
+    const replacedRows: OntologyLink[] = [];
     ops.forEach((op, index) => {
       if (op.type !== 'upsertLink') return;
-      const def = schema?.linkTypes.find((t) => t.name === op.linkType);
+      const def = linkDef(op.linkType);
       if (!def) return; // checked in step 1
+      const linkKey = op.id ?? deriveLinkKey(op.linkType, op.fromId, op.toId);
+      const fullKey = `${op.linkType}:${linkKey}`;
+      if (op.replaceExisting === true) {
+        for (const [key, link] of this._links) {
+          if (link._type !== op.linkType || link._tenantId !== ctx.tenantId || link._deletedAt)
+            continue;
+          if (link._fromId !== op.fromId || key === fullKey || stagedLinks.has(key)) continue;
+          stagedLinks.set(key, {
+            ...link,
+            _deletedAt: ts,
+            _version: link._version + 1,
+            _updatedAt: ts,
+          });
+          replacedRows.push(link);
+        }
+      }
       if (!liveObject(def.fromType, op.fromId) || !liveObject(def.toType, op.toId)) {
         missing.push(index);
         return;
       }
-      const linkKey = op.id ?? deriveLinkKey(op.linkType, op.fromId, op.toId);
-      const fullKey = `${op.linkType}:${linkKey}`;
       const existing = this._links.get(fullKey);
       if (existing && existing._tenantId !== ctx.tenantId) {
         throw bulkOperationError(index, 'ID_CONFLICT', 'conflict', `Operation ${index}: ${op.linkType} id is already in use`);
@@ -1177,8 +1391,11 @@ export class MemoryStorageProvider implements StorageProvider {
       }
       const names = declared('link', op.linkType);
       // A declared link `id` is the key; the operation cannot set it.
-      const given: Record<string, unknown> = names.includes('id') ? { ...op.properties, id: linkKey } : { ...op.properties };
-      const incoming = (name: string): unknown => (Object.hasOwn(given, name) ? given[name] ?? null : null);
+      const given: Record<string, unknown> = names.includes('id')
+        ? { ...op.properties, id: linkKey }
+        : { ...op.properties };
+      const incoming = (name: string): unknown =>
+        Object.hasOwn(given, name) ? (given[name] ?? null) : null;
       const unchanged =
         existing !== undefined &&
         existing._deletedAt === undefined &&
@@ -1228,11 +1445,14 @@ export class MemoryStorageProvider implements StorageProvider {
         { operationIndexes: missing.slice(0, 20) },
       );
     }
+    replacedRows.sort((a, b) => byKey(`${a._type}\u0000${a._id}`, `${b._type}\u0000${b._id}`));
+    for (const row of replacedRows) deletedLinks.push(linkRow(row));
+    const linksReplaced = replacedRows.length;
 
-    // 4. Cardinality over the final state: the batch's links are all live
-    // after it, and live links it does not touch stay as they are.
+    // 6. Cardinality over the final state: the batch's links are all live after
+    // it; live links it does not touch stay as they are; staged deletes are gone.
     for (const linkType of new Set(batchLinks.map((l) => l.linkType))) {
-      const cardinality = schema?.linkTypes.find((t) => t.name === linkType)?.cardinality;
+      const cardinality = linkDef(linkType)?.cardinality;
       if (!cardinality || cardinality === 'MANY_TO_MANY') continue;
       const inBatch = new Set(batchLinks.filter((l) => l.linkType === linkType).map((l) => l.fullKey));
       const byFrom = new Map<string, number>();
@@ -1240,7 +1460,7 @@ export class MemoryStorageProvider implements StorageProvider {
       const bump = (m: Map<string, number>, k: string) => m.set(k, (m.get(k) ?? 0) + 1);
       for (const [key, link] of this._links) {
         if (link._type !== linkType || link._tenantId !== ctx.tenantId || link._deletedAt) continue;
-        if (inBatch.has(key)) continue;
+        if (inBatch.has(key) || stagedLinks.has(key)) continue;
         bump(byFrom, link._fromId);
         bump(byTo, link._toId);
       }
@@ -1263,18 +1483,30 @@ export class MemoryStorageProvider implements StorageProvider {
       }
     }
 
-    // 5. Every check passed: apply.
+    // 7. Every check passed: apply.
     for (const [key, row] of objectWrites) {
       this._objects.set(key, row);
       this._pushVersionHistory(key, row);
     }
+    for (const [key, row] of deletedObjects) {
+      this._objects.set(key, row);
+      this._pushVersionHistory(key, row);
+    }
+    for (const [key, row] of stagedLinks) this._links.set(key, row);
     for (const [key, row] of linkWrites) this._links.set(key, row);
 
     return {
       accepted: ops.length,
       failed: 0,
       errors: [],
-      upsert: { objects: objectCounts, links: linkCounts, createdLinks },
+      upsert: {
+        objects: objectCounts,
+        links: linkCounts,
+        createdLinks,
+        linksReplaced,
+        linksCascaded,
+        deletedLinks,
+      },
     };
   }
 
@@ -1282,7 +1514,7 @@ export class MemoryStorageProvider implements StorageProvider {
     // An atomic batch is an upsert batch: it skips the idempotency cache, which
     // is safe because a replay finds every row unchanged.
     if (assertUpsertBatch(request)) {
-      return clone(this._doBulkUpsert(ctx, request.operations as BulkUpsertOperation[], request.compareProperty));
+      return clone(this._doBulkUpsert(ctx, request.operations, request.compareProperty));
     }
 
     // Idempotency check — scoped by tenant to prevent cross-tenant cache hits

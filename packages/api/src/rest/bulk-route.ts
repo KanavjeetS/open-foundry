@@ -5,7 +5,8 @@
  * request. Only a caller whose token carries an allowed `azp` (client id), an
  * allowed tenant and the bridge role may call it, and the batch may name only
  * the types the deployment allows. It is not a general write path: it takes
- * only declared, stored properties, and it never deletes.
+ * only declared, stored properties, and its deletes are soft (there is no hard
+ * delete path).
  *
  * Pipeline, in order:
  *   1. a Bearer token is required, even in development (no dev-user fallback)
@@ -37,11 +38,10 @@ import type {
   BulkCreatedLink,
   BulkMutationResult,
   BulkOperation,
-  BulkUpsertCounts,
   RequestContext,
   StorageProvider,
 } from '@openfoundry/spi';
-import { isPlatformError } from '@openfoundry/spi';
+import { deriveLinkKey, isPlatformError } from '@openfoundry/spi';
 import type {
   AuditWriter,
   AuthenticatedUser,
@@ -82,7 +82,25 @@ const SIZE_PATTERN = /^(\d+)\s*(b|kb|mb)?$/i;
 /** A UTF-16 code unit that is a surrogate without its partner. */
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 const TOP_LEVEL_KEYS: ReadonlySet<string> = new Set(['batchId', 'compareProperty', 'operations']);
-const ZERO_COUNTS: BulkUpsertCounts = { created: 0, updated: 0, unchanged: 0 };
+type AuditObjectCounts = BulkAuditSummary['objects'];
+type AuditLinkCounts = BulkAuditSummary['links'];
+type OperationKinds = BulkAuditSummary['operationKinds'];
+const ZERO_OBJECT_COUNTS: AuditObjectCounts = { created: 0, updated: 0, unchanged: 0, deleted: 0 };
+const ZERO_LINK_COUNTS: AuditLinkCounts = {
+  created: 0,
+  updated: 0,
+  unchanged: 0,
+  deleted: 0,
+  replaced: 0,
+  cascaded: 0,
+};
+const NO_OPERATIONS: OperationKinds = {
+  upsertObject: 0,
+  upsertLink: 0,
+  deleteObject: 0,
+  deleteLink: 0,
+  replaceExisting: 0,
+};
 
 // ─── Configuration ───
 
@@ -278,12 +296,24 @@ export function validateBulkBody(
 
   const valid: { index: number; op: BulkOperation }[] = [];
   const seen = new Set<string>();
+  const fromGroups = new Map<string, boolean>(); // `${linkType}|${from}` -> a re-target seen
+  const tupleTypes: ReadonlySet<string> = new Set(cfg.tupleLinkTypes);
   operations.forEach((raw: unknown, index: number) => {
-    const op = validateOperation(raw, index, schema, allowed, issues);
+    const op = validateOperation(raw, index, schema, allowed, tupleTypes, issues);
     if (op === null) return;
     const key = operationKey(op);
     if (seen.has(key)) issues.push({ index, code: 'DUPLICATE_KEY' });
     else seen.add(key);
+    if (op.type === 'upsertLink') {
+      // Two operations from one object, one of them a re-target: which target wins is not defined.
+      const group = `${op.linkType}\u0000${op.fromId}`;
+      const prior = fromGroups.get(group);
+      const replace = op.replaceExisting === true;
+      if (prior !== undefined && (replace || prior)) {
+        issues.push({ index, code: 'DUPLICATE_KEY', field: 'from' });
+      }
+      fromGroups.set(group, (prior ?? false) || replace);
+    }
     valid.push({ index, op });
   });
 
@@ -322,6 +352,7 @@ function validateOperation(
   index: number,
   schema: ParsedSchema,
   allowed: ReadonlySet<string>,
+  tupleTypes: ReadonlySet<string>,
   issues: BulkIssue[],
 ): BulkOperation | null {
   const before = issues.length;
@@ -336,7 +367,11 @@ function validateOperation(
 
   let op: BulkOperation | null = null;
   if (raw['op'] === 'upsertObject') op = objectOperation(raw, schema, allowed, add);
-  else if (raw['op'] === 'upsertLink') op = linkOperation(raw, schema, allowed, add);
+  else if (raw['op'] === 'upsertLink') op = linkOperation(raw, schema, allowed, tupleTypes, add);
+  else if (raw['op'] === 'deleteObject')
+    op = deleteObjectOperation(raw, schema, allowed, tupleTypes, add);
+  else if (raw['op'] === 'deleteLink')
+    op = deleteLinkOperation(raw, schema, allowed, tupleTypes, add);
   else add('INVALID_OPERATION', 'op');
 
   return issues.length === before ? op : null;
@@ -375,11 +410,12 @@ function linkOperation(
   raw: Record<string, unknown>,
   schema: ParsedSchema,
   allowed: ReadonlySet<string>,
+  tupleTypes: ReadonlySet<string>,
   add: (code: string, field?: string) => void,
 ): BulkOperation | null {
   checkKeys(
     raw,
-    ['op', 'linkType', 'from', 'to', 'id', 'properties'],
+    ['op', 'linkType', 'from', 'to', 'id', 'properties', 'replaceExisting'],
     ['op', 'linkType', 'from', 'to'],
     add,
   );
@@ -393,6 +429,27 @@ function linkOperation(
   if (!allowed.has(linkType.name)) {
     add('TYPE_NOT_ALLOWED', 'linkType');
     return null;
+  }
+
+  // A re-target: MANY_TO_ONE only, and refused on a tuple link type (fail closed).
+  let replaceExisting = false;
+  const replaceRaw = raw['replaceExisting'];
+  if (replaceRaw !== undefined) {
+    if (typeof replaceRaw !== 'boolean') {
+      add('INVALID_VALUE', 'replaceExisting');
+      return null;
+    }
+    if (replaceRaw) {
+      if (linkType.cardinality !== 'MANY_TO_ONE') {
+        add('INVALID_VALUE', 'replaceExisting');
+        return null;
+      }
+      if (tupleTypes.has(linkType.name)) {
+        add('TYPE_NOT_ALLOWED', 'linkType');
+        return null;
+      }
+      replaceExisting = true;
+    }
   }
 
   const properties =
@@ -411,6 +468,80 @@ function linkOperation(
     toId: to,
     ...(id !== undefined ? { id } : {}),
     properties,
+    ...(replaceExisting ? { replaceExisting: true } : {}),
+  };
+}
+
+/** A type that is an endpoint of a tuple link type: its delete would cascade tuple links, which are not revoked yet. */
+function isTupleEndpoint(
+  typeName: string,
+  schema: ParsedSchema,
+  tupleTypes: ReadonlySet<string>,
+): boolean {
+  return schema.linkTypes.some(
+    (l) => tupleTypes.has(l.name) && (l.from === typeName || l.to === typeName),
+  );
+}
+
+function deleteObjectOperation(
+  raw: Record<string, unknown>,
+  schema: ParsedSchema,
+  allowed: ReadonlySet<string>,
+  tupleTypes: ReadonlySet<string>,
+  add: (code: string, field?: string) => void,
+): BulkOperation | null {
+  checkKeys(raw, ['op', 'type', 'id'], ['op', 'type', 'id'], add);
+  const typeName = raw['type'];
+  const objectType = schema.objectTypes.find((t) => t.name === typeName);
+  if (typeName !== undefined && objectType === undefined) add('TYPE_NOT_FOUND', 'type');
+  const id = raw['id'];
+  if (id !== undefined && !isId(id)) add('INVALID_ID', 'id');
+  if (objectType === undefined) return null;
+  if (!allowed.has(objectType.name) || isTupleEndpoint(objectType.name, schema, tupleTypes)) {
+    add('TYPE_NOT_ALLOWED', 'type');
+    return null;
+  }
+  if (!isId(id)) return null;
+  return { type: 'deleteObject', objectType: objectType.name, id, mode: 'soft' };
+}
+
+/** A link delete takes its key: `id`, or both endpoints, whose derived key is the key. */
+function deleteLinkOperation(
+  raw: Record<string, unknown>,
+  schema: ParsedSchema,
+  allowed: ReadonlySet<string>,
+  tupleTypes: ReadonlySet<string>,
+  add: (code: string, field?: string) => void,
+): BulkOperation | null {
+  checkKeys(raw, ['op', 'linkType', 'id', 'from', 'to'], ['op', 'linkType'], add);
+  const linkTypeName = raw['linkType'];
+  const linkType = schema.linkTypes.find((t) => t.name === linkTypeName);
+  if (linkTypeName !== undefined && linkType === undefined) add('TYPE_NOT_FOUND', 'linkType');
+  for (const key of ['from', 'to', 'id'] as const) {
+    if (raw[key] !== undefined && !isId(raw[key])) add('INVALID_ID', key);
+  }
+  // Exactly one key form: the id alone, or both endpoints.
+  const byId = raw['id'] !== undefined;
+  const byEnds = raw['from'] !== undefined || raw['to'] !== undefined;
+  const bothEnds = raw['from'] !== undefined && raw['to'] !== undefined;
+  if (byId === byEnds || (byEnds && !bothEnds)) add('INVALID_OPERATION');
+  if (linkType === undefined) return null;
+  if (!allowed.has(linkType.name) || tupleTypes.has(linkType.name)) {
+    add('TYPE_NOT_ALLOWED', 'linkType');
+    return null;
+  }
+  const id = raw['id'];
+  if (byId) {
+    if (!isId(id)) return null;
+    return { type: 'deleteLink', linkType: linkType.name, id };
+  }
+  const from = raw['from'];
+  const to = raw['to'];
+  if (!isId(from) || !isId(to)) return null;
+  return {
+    type: 'deleteLink',
+    linkType: linkType.name,
+    id: deriveLinkKey(linkType.name, from, to),
   };
 }
 
@@ -573,11 +704,15 @@ function isCalendarDate(value: string): boolean {
   return date.getUTCFullYear() === y && date.getUTCMonth() === m - 1 && date.getUTCDate() === d;
 }
 
+/** One row per key: an upsert and a delete of the same object or link are the same key. */
 function operationKey(op: BulkOperation): string {
-  if (op.type === 'upsertObject') return `object\u0000${op.objectType}\u0000${op.id}`;
-  if (op.type === 'upsertLink') {
-    return `link\u0000${op.linkType}\u0000${op.id ?? `${op.fromId}\u0000${op.toId}`}`;
+  if (op.type === 'upsertObject' || op.type === 'deleteObject') {
+    return `object\u0000${op.objectType}\u0000${op.id}`;
   }
+  if (op.type === 'upsertLink') {
+    return `link\u0000${op.linkType}\u0000${op.id ?? deriveLinkKey(op.linkType, op.fromId, op.toId)}`;
+  }
+  if (op.type === 'deleteLink') return `link\u0000${op.linkType}\u0000${op.id}`;
   return op.type;
 }
 
@@ -586,11 +721,18 @@ function operationKey(op: BulkOperation): string {
 interface AuditScope {
   batchId: string;
   operationCount: number;
+  operationKinds: OperationKinds;
   objectTypes: string[];
   linkTypes: string[];
 }
 
-const EMPTY_SCOPE: AuditScope = { batchId: '', operationCount: 0, objectTypes: [], linkTypes: [] };
+const EMPTY_SCOPE: AuditScope = {
+  batchId: '',
+  operationCount: 0,
+  operationKinds: NO_OPERATIONS,
+  objectTypes: [],
+  linkTypes: [],
+};
 
 /**
  * What an audit record says about a body, read from the raw body so that a
@@ -605,12 +747,24 @@ function auditScope(body: unknown, schema: ParsedSchema): AuditScope {
   const linkNames = new Set(schema.linkTypes.map((t) => t.name));
   const objectTypes: string[] = [];
   const linkTypes: string[] = [];
+  const operationKinds: OperationKinds = { ...NO_OPERATIONS };
   for (const op of ops) {
     if (!isRecord(op)) continue;
     const type = op['type'];
     const linkType = op['linkType'];
+    const kind = op['op'];
     if (
-      op['op'] === 'upsertObject' &&
+      kind === 'upsertObject' ||
+      kind === 'deleteObject' ||
+      kind === 'upsertLink' ||
+      kind === 'deleteLink'
+    ) {
+      operationKinds[kind] += 1;
+    }
+    if (kind === 'upsertLink' && op['replaceExisting'] === true)
+      operationKinds.replaceExisting += 1;
+    if (
+      (kind === 'upsertObject' || kind === 'deleteObject') &&
       typeof type === 'string' &&
       objectNames.has(type) &&
       !objectTypes.includes(type)
@@ -618,7 +772,7 @@ function auditScope(body: unknown, schema: ParsedSchema): AuditScope {
       objectTypes.push(type);
     }
     if (
-      op['op'] === 'upsertLink' &&
+      (kind === 'upsertLink' || kind === 'deleteLink') &&
       typeof linkType === 'string' &&
       linkNames.has(linkType) &&
       !linkTypes.includes(linkType)
@@ -629,6 +783,7 @@ function auditScope(body: unknown, schema: ParsedSchema): AuditScope {
   return {
     batchId: isId(batch) ? batch : '',
     operationCount: ops.length,
+    operationKinds,
     objectTypes,
     linkTypes,
   };
@@ -658,8 +813,8 @@ export async function handleBulkUpsert(
     await tryAudit(deps, user, {
       result: 'error',
       scope,
-      objects: ZERO_COUNTS,
-      links: ZERO_COUNTS,
+      objects: ZERO_OBJECT_COUNTS,
+      links: ZERO_LINK_COUNTS,
       tuples: { minted: 0, failed: 0 },
       errorCodes,
     });
@@ -683,21 +838,21 @@ export async function handleBulkUpsert(
     await tryAudit(deps, user, {
       result: 'error',
       scope,
-      objects: ZERO_COUNTS,
-      links: ZERO_COUNTS,
+      objects: ZERO_OBJECT_COUNTS,
+      links: ZERO_LINK_COUNTS,
       tuples: { minted: 0, failed: 0 },
       errorCodes: [failure.code],
     });
     return failure.response;
   }
 
-  const upsert = result.upsert ?? { objects: ZERO_COUNTS, links: ZERO_COUNTS, createdLinks: [] };
-  const tuples = await mintTuples(upsert.createdLinks, deps, cfg);
+  const counts = countsOf(result.upsert);
+  const tuples = await mintTuples(result.upsert?.createdLinks ?? [], deps, cfg);
   const audited = await tryAudit(deps, user, {
     result: 'success',
-    scope,
-    objects: upsert.objects,
-    links: upsert.links,
+    scope: withCascadedTypes(scope, result.upsert?.deletedLinks ?? []),
+    objects: counts.objects,
+    links: counts.links,
     tuples,
   });
   if (!audited) {
@@ -714,12 +869,46 @@ export async function handleBulkUpsert(
     body: {
       data: {
         batchId: checked.batchId,
-        objects: upsert.objects,
-        links: upsert.links,
+        objects: counts.objects,
+        links: counts.links,
         tuples,
       },
     },
   };
+}
+
+/** Response and audit counts of a batch: every key is present, and 0 when the batch does not use it. */
+function countsOf(upsert: BulkMutationResult['upsert']): {
+  objects: AuditObjectCounts;
+  links: AuditLinkCounts;
+} {
+  if (upsert === undefined)
+    return { objects: { ...ZERO_OBJECT_COUNTS }, links: { ...ZERO_LINK_COUNTS } };
+  return {
+    objects: {
+      created: upsert.objects.created,
+      updated: upsert.objects.updated,
+      unchanged: upsert.objects.unchanged,
+      deleted: upsert.objects.deleted ?? 0,
+    },
+    links: {
+      created: upsert.links.created,
+      updated: upsert.links.updated,
+      unchanged: upsert.links.unchanged,
+      deleted: upsert.links.deleted ?? 0,
+      replaced: upsert.linksReplaced,
+      cascaded: upsert.linksCascaded,
+    },
+  };
+}
+
+/** The batch's link types, with those a delete's cascade reached added to the ones the body named. */
+function withCascadedTypes(scope: AuditScope, deleted: BulkCreatedLink[]): AuditScope {
+  const linkTypes = [...scope.linkTypes];
+  for (const link of deleted) {
+    if (!linkTypes.includes(link.linkType)) linkTypes.push(link.linkType);
+  }
+  return { ...scope, linkTypes };
 }
 
 /**
@@ -759,8 +948,8 @@ async function mintTuples(
 interface AuditFacts {
   result: 'success' | 'error' | 'denied';
   scope: AuditScope;
-  objects?: BulkUpsertCounts;
-  links?: BulkUpsertCounts;
+  objects?: AuditObjectCounts;
+  links?: AuditLinkCounts;
   tuples: { minted: number; failed: number };
   errorCodes?: string[];
   denialReason?: string;
@@ -777,8 +966,9 @@ async function tryAudit(
     ...(user.clientId !== undefined ? { clientId: user.clientId } : {}),
     batchId: facts.scope.batchId,
     operationCount: facts.scope.operationCount,
-    objects: facts.objects ?? ZERO_COUNTS,
-    links: facts.links ?? ZERO_COUNTS,
+    objects: facts.objects ?? ZERO_OBJECT_COUNTS,
+    links: facts.links ?? ZERO_LINK_COUNTS,
+    operationKinds: facts.scope.operationKinds,
     objectTypes: facts.scope.objectTypes,
     linkTypes: facts.scope.linkTypes,
     tuples: facts.tuples,
@@ -914,8 +1104,15 @@ function storageFailure(err: unknown): { code: string; response: RestResponse } 
   });
   return {
     code: client.code,
-    response: client.code === 'BATCH_TIMEOUT' ? { ...response, status: 503 } : response,
+    response: statusOverride(client.code, response),
   };
+}
+
+/** A batch timeout is a retryable 503; a cascade over the limit is refused as 413, like a batch that is too large. */
+function statusOverride(code: string, response: RestResponse): RestResponse {
+  if (code === 'BATCH_TIMEOUT') return { ...response, status: 503 };
+  if (code === 'CASCADE_LIMIT_EXCEEDED') return { ...response, status: 413 };
+  return response;
 }
 
 /** Operation indexes a storage error names: a list, or one index. Negative values mean the batch. */

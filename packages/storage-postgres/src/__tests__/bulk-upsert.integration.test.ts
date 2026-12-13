@@ -12,7 +12,9 @@
  * The 10k-row benchmark (P5) runs only with BULK_BENCH=1.
  */
 
+import { createHash } from 'node:crypto';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import * as spiExports from '@openfoundry/spi';
 import type {
   BulkMutationRequest,
   BulkOperation,
@@ -747,4 +749,489 @@ describeWithPg('bulk upsert: stage C fixes (PostgreSQL integration)', () => {
     }
     expect(await countRows('invoice')).toBe(N);
   }, 60_000);
+});
+
+// Deletes and re-targets: the same cases as the memory provider's
+// `bulk delete and re-target` block (D1-D11, R1-R6, C1-C2, K1), plus the
+// Postgres-only R7 (concurrent re-targets) and R8 (1,000 deletes with cascades).
+describeWithPg('bulk delete and re-target (PostgreSQL integration)', () => {
+  let provider: PostgresStorageProvider;
+  let dataSchema: string;
+  let seq = 0;
+  let batchSeq = 0;
+
+  const delSchema: OntologySchema = {
+    version: 3,
+    objectTypes: [
+      {
+        name: 'Invoice',
+        properties: [
+          { name: 'amountEur', type: 'Float' },
+          { name: 'status', type: 'String' },
+        ],
+      },
+      { name: 'Supplier', properties: [{ name: 'name', type: 'String', required: true }] },
+    ],
+    linkTypes: [
+      {
+        name: 'BilledBy',
+        fromType: 'Invoice',
+        toType: 'Supplier',
+        cardinality: 'MANY_TO_ONE',
+        properties: [
+          { name: 'id', type: 'ID', required: true },
+          { name: 'note', type: 'String' },
+        ],
+      },
+      {
+        name: 'Tagged',
+        fromType: 'Invoice',
+        toType: 'Supplier',
+        cardinality: 'MANY_TO_MANY',
+        properties: [{ name: 'id', type: 'ID', required: true }],
+      },
+      {
+        name: 'Disputes',
+        fromType: 'Supplier',
+        toType: 'Invoice',
+        cardinality: 'MANY_TO_MANY',
+        properties: [{ name: 'id', type: 'ID', required: true }],
+      },
+      {
+        name: 'Settles',
+        fromType: 'Invoice',
+        toType: 'Supplier',
+        cardinality: 'ONE_TO_ONE',
+        properties: [{ name: 'id', type: 'ID', required: true }],
+      },
+    ],
+  };
+
+  const obj = (
+    id: string,
+    properties: Record<string, unknown>,
+    objectType = 'Invoice',
+  ): BulkOperation => ({ type: 'upsertObject', objectType, id, properties });
+  const link = (
+    linkType: string,
+    fromId: string,
+    toId: string,
+    extra: { id?: string; replaceExisting?: boolean } = {},
+  ): BulkOperation => ({ type: 'upsertLink', linkType, fromId, toId, ...extra });
+  const delObj = (id: string, objectType = 'Invoice'): BulkOperation => ({
+    type: 'deleteObject',
+    objectType,
+    id,
+    mode: 'soft',
+  });
+  const delLink = (linkType: string, id: string): BulkOperation => ({
+    type: 'deleteLink',
+    linkType,
+    id,
+  });
+  const batch = (
+    operations: BulkOperation[],
+    extra: Partial<BulkMutationRequest> = {},
+  ): BulkMutationRequest => ({
+    idempotencyKey: `pg-del-${++batchSeq}`,
+    atomic: true,
+    operations,
+    ...extra,
+  });
+  const liveLinks = async (
+    linkType: string,
+    fromId: string,
+    ctx: RequestContext = tenantA,
+  ): Promise<Array<{ _id: string; _toId: string }>> =>
+    (await provider.getLinks(ctx, fromId, linkType, 'outbound')).items as Array<{
+      _id: string;
+      _toId: string;
+    }>;
+  const countRows = async (table: string, ctx: RequestContext = tenantA): Promise<number> => {
+    const r = await provider.pool.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM "${dataSchema}"."${table}" WHERE "_tenant_id" = $1`,
+      [ctx.tenantId],
+    );
+    return r.rows[0]!.n;
+  };
+  const historyRows = async (id: string): Promise<{ n: number; maxv: number }> => {
+    const r = await provider.pool.query<{ n: number; maxv: number }>(
+      `SELECT count(*)::int AS n, coalesce(max("_version"), 0)::int AS maxv
+         FROM "${dataSchema}"."invoice_history" WHERE "_tenant_id" = $1 AND "_id" = $2`,
+      [tenantA.tenantId, id],
+    );
+    return r.rows[0]!;
+  };
+
+  beforeEach(async () => {
+    dataSchema = `bulk_del_${process.pid}_${++seq}`;
+    const u = parseUrl(PG_TEST_URL!);
+    provider = new PostgresStorageProvider({ ...u, maxPoolSize: 4, dataSchema });
+    await provider.pool.query(`CREATE SCHEMA "${dataSchema}"`);
+    await provider.applySchema(tenantA, delSchema);
+  });
+
+  afterEach(async () => {
+    try {
+      await provider.pool.query(`DROP SCHEMA IF EXISTS "${dataSchema}" CASCADE`);
+    } finally {
+      await provider.close();
+    }
+  });
+
+  it('D1 deleting a live object soft-deletes it, bumps its version and writes one history row', async () => {
+    await provider.bulkMutate(tenantA, batch([obj('inv:t:1', { amountEur: 1 })]));
+    const r = await provider.bulkMutate(tenantA, batch([delObj('inv:t:1')]));
+    expect(r.upsert?.objects).toEqual({ created: 0, updated: 0, unchanged: 0, deleted: 1 });
+    expect(await provider.getObject(tenantA, 'Invoice', 'inv:t:1')).toBeNull();
+    expect(await historyRows('inv:t:1')).toEqual({ n: 2, maxv: 2 });
+  });
+
+  it('D2 an absent id and an already deleted id are unchanged: no version, no history row', async () => {
+    const absent = await provider.bulkMutate(tenantA, batch([delObj('inv:none')]));
+    expect(absent.upsert?.objects).toEqual({ created: 0, updated: 0, unchanged: 1, deleted: 0 });
+    await provider.bulkMutate(tenantA, batch([obj('inv:t:1', { amountEur: 1 })]));
+    await provider.bulkMutate(tenantA, batch([delObj('inv:t:1')]));
+    const again = await provider.bulkMutate(tenantA, batch([delObj('inv:t:1')]));
+    expect(again.upsert?.objects).toEqual({ created: 0, updated: 0, unchanged: 1, deleted: 0 });
+    expect(await historyRows('inv:t:1')).toEqual({ n: 2, maxv: 2 });
+  });
+
+  it('D3 a replayed delete batch is all unchanged', async () => {
+    await provider.bulkMutate(tenantA, batch([obj('inv:t:1', { amountEur: 1 })]));
+    const ops = [delObj('inv:t:1')];
+    await provider.bulkMutate(tenantA, batch(ops));
+    const replay = await provider.bulkMutate(tenantA, batch(ops));
+    expect(replay.upsert?.objects).toEqual({ created: 0, updated: 0, unchanged: 1, deleted: 0 });
+  });
+
+  it('D4 deleting an object cascades its live links in both directions; another tenant is untouched', async () => {
+    const setup = [
+      obj('inv:t:1', { amountEur: 1 }),
+      obj('sup:a', { name: 'A' }, 'Supplier'),
+      obj('sup:b', { name: 'B' }, 'Supplier'),
+      link('BilledBy', 'inv:t:1', 'sup:a', { id: 'bb-1' }),
+      link('Tagged', 'inv:t:1', 'sup:b', { id: 'tag-1' }),
+      link('Disputes', 'sup:a', 'inv:t:1', { id: 'dis-1' }),
+    ];
+    await provider.bulkMutate(tenantA, batch(setup));
+    await provider.bulkMutate(tenantB, batch(setup));
+    const r = await provider.bulkMutate(tenantA, batch([delObj('inv:t:1')]));
+    expect(r.upsert?.objects.deleted).toBe(1);
+    expect(r.upsert?.linksCascaded).toBe(3);
+    expect(r.upsert?.deletedLinks.map((l) => l.linkType).sort()).toEqual([
+      'BilledBy',
+      'Disputes',
+      'Tagged',
+    ]);
+    expect(await liveLinks('BilledBy', 'inv:t:1')).toEqual([]);
+    expect(await liveLinks('Tagged', 'inv:t:1')).toEqual([]);
+    expect(await liveLinks('Disputes', 'sup:a')).toEqual([]);
+    expect(await liveLinks('BilledBy', 'inv:t:1', tenantB)).toHaveLength(1);
+  });
+
+  it('D5 deleteLink by key soft-deletes the link; an absent key is unchanged', async () => {
+    await provider.bulkMutate(
+      tenantA,
+      batch([
+        obj('inv:t:1', { amountEur: 1 }),
+        obj('sup:a', { name: 'A' }, 'Supplier'),
+        link('Tagged', 'inv:t:1', 'sup:a', { id: 'tag-1' }),
+        link('BilledBy', 'inv:t:1', 'sup:a'),
+      ]),
+    );
+    const derived = (await liveLinks('BilledBy', 'inv:t:1'))[0]!._id;
+    const r = await provider.bulkMutate(
+      tenantA,
+      batch([delLink('Tagged', 'tag-1'), delLink('BilledBy', derived)]),
+    );
+    expect(r.upsert?.links.deleted).toBe(2);
+    expect(await liveLinks('Tagged', 'inv:t:1')).toEqual([]);
+    expect(await liveLinks('BilledBy', 'inv:t:1')).toEqual([]);
+    const absent = await provider.bulkMutate(tenantA, batch([delLink('Tagged', 'no-such-link')]));
+    expect(absent.upsert?.links).toEqual({ created: 0, updated: 0, unchanged: 1, deleted: 0 });
+  });
+
+  it('D6 an upsert and a delete of the same object in one batch: VALIDATION_ERROR, nothing written', async () => {
+    await expect(
+      provider.bulkMutate(tenantA, batch([obj('inv:t:1', { amountEur: 1 }), delObj('inv:t:1')])),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+    expect(await countRows('invoice')).toBe(0);
+  });
+
+  it('D7 a link to an object deleted in the same batch: LINK_ENDPOINT_NOT_FOUND, the delete is rolled back', async () => {
+    await provider.bulkMutate(
+      tenantA,
+      batch([obj('inv:t:1', { amountEur: 1 }), obj('sup:a', { name: 'A' }, 'Supplier')]),
+    );
+    await expect(
+      provider.bulkMutate(
+        tenantA,
+        batch([delObj('inv:t:1'), link('BilledBy', 'inv:t:1', 'sup:a')]),
+      ),
+    ).rejects.toMatchObject({ code: 'LINK_ENDPOINT_NOT_FOUND', details: { operationIndex: 1 } });
+    expect(await provider.getObject(tenantA, 'Invoice', 'inv:t:1')).not.toBeNull();
+  });
+
+  it('D8 a failure after the deletes persists no delete, no cascade and no replace', async () => {
+    await provider.bulkMutate(
+      tenantA,
+      batch([
+        obj('inv:t:1', { amountEur: 1 }),
+        obj('sup:a', { name: 'A' }, 'Supplier'),
+        link('Tagged', 'inv:t:1', 'sup:a', { id: 'tag-1' }),
+      ]),
+    );
+    await expect(
+      provider.bulkMutate(
+        tenantA,
+        batch([delObj('inv:t:1'), link('BilledBy', 'inv:t:missing', 'sup:a')]),
+      ),
+    ).rejects.toMatchObject({ code: 'LINK_ENDPOINT_NOT_FOUND' });
+    expect(await provider.getObject(tenantA, 'Invoice', 'inv:t:1')).not.toBeNull();
+    expect(await liveLinks('Tagged', 'inv:t:1')).toHaveLength(1);
+  });
+
+  it('D9 an upsert revives a soft-deleted object; its cascaded links stay deleted until upserted again', async () => {
+    await provider.bulkMutate(
+      tenantA,
+      batch([
+        obj('inv:t:1', { amountEur: 1 }),
+        obj('sup:a', { name: 'A' }, 'Supplier'),
+        link('Tagged', 'inv:t:1', 'sup:a', { id: 'tag-1' }),
+      ]),
+    );
+    await provider.bulkMutate(tenantA, batch([delObj('inv:t:1')]));
+    const revived = await provider.bulkMutate(tenantA, batch([obj('inv:t:1', { amountEur: 2 })]));
+    expect(revived.upsert?.objects).toEqual({ created: 0, updated: 1, unchanged: 0 });
+    expect(await liveLinks('Tagged', 'inv:t:1')).toEqual([]);
+    const relink = await provider.bulkMutate(
+      tenantA,
+      batch([link('Tagged', 'inv:t:1', 'sup:a', { id: 'tag-1' })]),
+    );
+    expect(relink.upsert?.links.updated).toBe(1);
+    expect(await liveLinks('Tagged', 'inv:t:1')).toHaveLength(1);
+  });
+
+  it('D10 tenant B deleting an id that exists only in tenant A: unchanged, A intact, no ID_CONFLICT', async () => {
+    await provider.bulkMutate(tenantA, batch([obj('inv:t:1', { amountEur: 1 })]));
+    const r = await provider.bulkMutate(tenantB, batch([delObj('inv:t:1')]));
+    expect(r.upsert?.objects).toEqual({ created: 0, updated: 0, unchanged: 1, deleted: 0 });
+    expect(await provider.getObject(tenantA, 'Invoice', 'inv:t:1')).not.toBeNull();
+  });
+
+  it('D11 a hard delete in an atomic batch, and a deleteLink outside one: VALIDATION_ERROR', async () => {
+    await provider.bulkMutate(tenantA, batch([obj('inv:t:1', { amountEur: 1 })]));
+    await expect(
+      provider.bulkMutate(
+        tenantA,
+        batch([{ type: 'deleteObject', objectType: 'Invoice', id: 'inv:t:1', mode: 'hard' }]),
+      ),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+    await expect(
+      provider.bulkMutate(tenantA, {
+        idempotencyKey: 'pg-non-atomic-link',
+        operations: [delLink('Tagged', 'tag-1')],
+      }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+    expect(await provider.getObject(tenantA, 'Invoice', 'inv:t:1')).not.toBeNull();
+  });
+
+  it('C1/C2 a cascade over 10,000 links is refused whole with CASCADE_LIMIT_EXCEEDED; exactly 10,000 is accepted', async () => {
+    const CHUNK = 2000;
+    const TOTAL = 10_001;
+    await provider.bulkMutate(tenantA, batch([obj('inv:cap:1', { amountEur: 1 })]));
+    for (let start = 0; start < TOTAL; start += CHUNK) {
+      const ops: BulkOperation[] = [];
+      for (let i = start; i < Math.min(start + CHUNK, TOTAL); i++) {
+        ops.push(obj(`sup:cap:${i}`, { name: `s${i}` }, 'Supplier'));
+        ops.push(link('Tagged', 'inv:cap:1', `sup:cap:${i}`, { id: `tag-cap-${i}` }));
+      }
+      await provider.bulkMutate(tenantA, batch(ops));
+    }
+
+    await expect(provider.bulkMutate(tenantA, batch([delObj('inv:cap:1')]))).rejects.toMatchObject({
+      code: 'CASCADE_LIMIT_EXCEEDED',
+    });
+    expect(await provider.getObject(tenantA, 'Invoice', 'inv:cap:1')).not.toBeNull();
+
+    await provider.bulkMutate(tenantA, batch([delLink('Tagged', 'tag-cap-0')]));
+    const ok = await provider.bulkMutate(tenantA, batch([delObj('inv:cap:1')]));
+    expect(ok.upsert?.linksCascaded).toBe(10_000);
+  }, 180_000);
+
+  it('R1 a MANY_TO_ONE re-target with replaceExisting replaces the live link and creates the new one', async () => {
+    await provider.bulkMutate(
+      tenantA,
+      batch([
+        obj('inv:t:1', { amountEur: 1 }),
+        obj('sup:a', { name: 'A' }, 'Supplier'),
+        obj('sup:b', { name: 'B' }, 'Supplier'),
+        link('BilledBy', 'inv:t:1', 'sup:a', { id: 'bb-1' }),
+      ]),
+    );
+    const r = await provider.bulkMutate(
+      tenantA,
+      batch([link('BilledBy', 'inv:t:1', 'sup:b', { id: 'bb-2', replaceExisting: true })]),
+    );
+    expect(r.upsert?.linksReplaced).toBe(1);
+    expect(r.upsert?.links.created).toBe(1);
+    expect((await liveLinks('BilledBy', 'inv:t:1')).map((l) => l._toId)).toEqual(['sup:b']);
+  });
+
+  it('R2 the same re-target without replaceExisting: CARDINALITY_VIOLATION, the old link intact', async () => {
+    await provider.bulkMutate(
+      tenantA,
+      batch([
+        obj('inv:t:1', { amountEur: 1 }),
+        obj('sup:a', { name: 'A' }, 'Supplier'),
+        obj('sup:b', { name: 'B' }, 'Supplier'),
+        link('BilledBy', 'inv:t:1', 'sup:a', { id: 'bb-1' }),
+      ]),
+    );
+    await expect(
+      provider.bulkMutate(tenantA, batch([link('BilledBy', 'inv:t:1', 'sup:b', { id: 'bb-2' })])),
+    ).rejects.toMatchObject({ code: 'CARDINALITY_VIOLATION' });
+    expect((await liveLinks('BilledBy', 'inv:t:1')).map((l) => l._toId)).toEqual(['sup:a']);
+  });
+
+  it('R3 replaceExisting on a ONE_TO_ONE or MANY_TO_MANY link type: VALIDATION_ERROR', async () => {
+    await provider.bulkMutate(
+      tenantA,
+      batch([obj('inv:t:1', { amountEur: 1 }), obj('sup:a', { name: 'A' }, 'Supplier')]),
+    );
+    await expect(
+      provider.bulkMutate(
+        tenantA,
+        batch([link('Settles', 'inv:t:1', 'sup:a', { id: 's-1', replaceExisting: true })]),
+      ),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+    await expect(
+      provider.bulkMutate(
+        tenantA,
+        batch([link('Tagged', 'inv:t:1', 'sup:a', { id: 't-1', replaceExisting: true })]),
+      ),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+  });
+
+  it('R4 replaceExisting when the live link already has the same key: replaced 0, unchanged 1', async () => {
+    await provider.bulkMutate(
+      tenantA,
+      batch([
+        obj('inv:t:1', { amountEur: 1 }),
+        obj('sup:a', { name: 'A' }, 'Supplier'),
+        link('BilledBy', 'inv:t:1', 'sup:a', { id: 'bb-1' }),
+      ]),
+    );
+    const r = await provider.bulkMutate(
+      tenantA,
+      batch([link('BilledBy', 'inv:t:1', 'sup:a', { id: 'bb-1', replaceExisting: true })]),
+    );
+    expect(r.upsert?.linksReplaced).toBe(0);
+    expect(r.upsert?.links.unchanged).toBe(1);
+  });
+
+  it('R5 two re-targets of one from in a batch: VALIDATION_ERROR', async () => {
+    await provider.bulkMutate(
+      tenantA,
+      batch([
+        obj('inv:t:1', { amountEur: 1 }),
+        obj('sup:a', { name: 'A' }, 'Supplier'),
+        obj('sup:b', { name: 'B' }, 'Supplier'),
+      ]),
+    );
+    await expect(
+      provider.bulkMutate(
+        tenantA,
+        batch([
+          link('BilledBy', 'inv:t:1', 'sup:a', { id: 'bb-1', replaceExisting: true }),
+          link('BilledBy', 'inv:t:1', 'sup:b', { id: 'bb-2', replaceExisting: true }),
+        ]),
+      ),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+  });
+
+  it('R6 a replace followed by a later failure leaves the old link live', async () => {
+    await provider.bulkMutate(
+      tenantA,
+      batch([
+        obj('inv:t:1', { amountEur: 1 }),
+        obj('sup:a', { name: 'A' }, 'Supplier'),
+        obj('sup:b', { name: 'B' }, 'Supplier'),
+        link('BilledBy', 'inv:t:1', 'sup:a', { id: 'bb-1' }),
+      ]),
+    );
+    await expect(
+      provider.bulkMutate(
+        tenantA,
+        batch([
+          link('BilledBy', 'inv:t:1', 'sup:b', { id: 'bb-2', replaceExisting: true }),
+          link('Tagged', 'inv:t:missing', 'sup:a', { id: 'tag-x' }),
+        ]),
+      ),
+    ).rejects.toMatchObject({ code: 'LINK_ENDPOINT_NOT_FOUND' });
+    expect((await liveLinks('BilledBy', 'inv:t:1')).map((l) => l._toId)).toEqual(['sup:a']);
+  });
+
+  it('R7 two concurrent re-targets of one from: never two live links; each result is success or CARDINALITY_VIOLATION', async () => {
+    await provider.bulkMutate(
+      tenantA,
+      batch([
+        obj('inv:r:1', { amountEur: 1 }),
+        obj('sup:a', { name: 'A' }, 'Supplier'),
+        obj('sup:b', { name: 'B' }, 'Supplier'),
+        obj('sup:c', { name: 'C' }, 'Supplier'),
+        link('BilledBy', 'inv:r:1', 'sup:a', { id: 'bb-0' }),
+      ]),
+    );
+    const results = await Promise.allSettled([
+      provider.bulkMutate(
+        tenantA,
+        batch([link('BilledBy', 'inv:r:1', 'sup:b', { id: 'bb-b', replaceExisting: true })]),
+      ),
+      provider.bulkMutate(
+        tenantA,
+        batch([link('BilledBy', 'inv:r:1', 'sup:c', { id: 'bb-c', replaceExisting: true })]),
+      ),
+    ]);
+    expect(results.some((r) => r.status === 'fulfilled')).toBe(true);
+    for (const r of results) {
+      if (r.status === 'rejected') {
+        expect((r.reason as { code?: string }).code).toBe('CARDINALITY_VIOLATION');
+      }
+    }
+    expect(await liveLinks('BilledBy', 'inv:r:1')).toHaveLength(1);
+  });
+
+  it('R8 1,000 deletes with cascades each take under 5 s', async () => {
+    const N = 1000;
+    await provider.bulkMutate(tenantA, batch([obj('sup:shared', { name: 'S' }, 'Supplier')]));
+    for (let start = 0; start < N; start += 500) {
+      const ops: BulkOperation[] = [];
+      for (let i = start; i < start + 500; i++) {
+        ops.push(obj(`inv:p:${i}`, { amountEur: i }));
+        ops.push(link('Tagged', `inv:p:${i}`, 'sup:shared', { id: `tag-p-${i}` }));
+      }
+      await provider.bulkMutate(tenantA, batch(ops));
+    }
+    const started = Date.now();
+    const r = await provider.bulkMutate(
+      tenantA,
+      batch(Array.from({ length: N }, (_, i) => delObj(`inv:p:${i}`))),
+    );
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(r.upsert?.objects.deleted).toBe(N);
+    expect(r.upsert?.linksCascaded).toBe(N);
+  }, 120_000);
+
+  it('K1 deriveLinkKey from spi equals the previous Postgres formula for a fixed vector', async () => {
+    const spiDerive = (spiExports as unknown as Record<string, unknown>)['deriveLinkKey'] as
+      ((linkType: string, fromId: string, toId: string) => string) | undefined;
+    expect(typeof spiDerive).toBe('function');
+    const expected = `lk:${createHash('sha256')
+      .update('Tagged\u0000inv:k:1\u0000sup:k:1')
+      .digest('hex')
+      .slice(0, 32)}`;
+    expect(spiDerive!('Tagged', 'inv:k:1', 'sup:k:1')).toBe(expected);
+  });
 });

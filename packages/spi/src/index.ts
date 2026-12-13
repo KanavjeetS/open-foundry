@@ -108,11 +108,16 @@ export type {
 // Bulk upsert batch rules shared by storage providers
 export {
   isUpsertOperation,
+  isAtomicOperation,
   assertUpsertBatch,
   assertUpsertOperationShape,
+  assertDeleteOperationShape,
   bulkOperationError,
+  cascadeLimitError,
+  deriveLinkKey,
+  BULK_MAX_CASCADED_LINKS,
 } from './bulk-upsert.js';
-export type { BulkUpsertOperation } from './bulk-upsert.js';
+export type { BulkUpsertOperation, BulkDeleteOperation } from './bulk-upsert.js';
 
 // Keyset cursors for getLinks
 export { encodeLinkCursor, decodeLinkCursor, assertCursorOrOffset } from './link-cursor.js';

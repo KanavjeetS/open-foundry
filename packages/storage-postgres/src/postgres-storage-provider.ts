@@ -38,8 +38,12 @@ import type {
   SearchQuery,
   SearchResult,
 } from '@openfoundry/spi';
-import { assertObjectType, assertLinkType, assertFilterFields, assertUpsertBatch } from '@openfoundry/spi';
-import type { BulkUpsertOperation } from '@openfoundry/spi';
+import {
+  assertObjectType,
+  assertLinkType,
+  assertFilterFields,
+  assertUpsertBatch,
+} from '@openfoundry/spi';
 
 // ─── Module imports ───
 import { createLogger } from '@openfoundry/observability';
@@ -519,8 +523,15 @@ export class PostgresStorageProvider implements StorageProvider {
   private async _dropRelaxedUniqueIndexes(q: Queryable, schema: OntologySchema): Promise<void> {
     for (const type of schema.objectTypes) {
       const table = physicalName(snakeCase(type.name));
-      const stillUnique = new Set((type.indexes ?? []).filter((i) => i.unique).map((i) => snakeCase(i.field)));
-      const found = await q.query<{ name: string; natts: number; first: string | null; last: string | null }>(
+      const stillUnique = new Set(
+        (type.indexes ?? []).filter((i) => i.unique).map((i) => snakeCase(i.field)),
+      );
+      const found = await q.query<{
+        name: string;
+        natts: number;
+        first: string | null;
+        last: string | null;
+      }>(
         `SELECT i.relname AS name, x.indnatts AS natts,
                 (SELECT a.attname FROM pg_attribute a WHERE a.attrelid = t.oid AND a.attnum = x.indkey[0]) AS first,
                 (SELECT a.attname FROM pg_attribute a WHERE a.attrelid = t.oid AND a.attnum = x.indkey[x.indnatts - 1]) AS last
@@ -709,7 +720,7 @@ export class PostgresStorageProvider implements StorageProvider {
     if (assertUpsertBatch(request)) {
       const declared: OntologySchema = this._guardSchema() ?? { version: 0, objectTypes: [], linkTypes: [] };
       return withTransaction(this._pool, undefined, (q) =>
-        bulkUpsert(q, ctx, declared, request.operations as BulkUpsertOperation[], this._dataSchema, request.compareProperty),
+        bulkUpsert(q, ctx, declared, request.operations, this._dataSchema, request.compareProperty),
       ).catch((err: unknown) => {
         throw mapBatchContention(err);
       });
@@ -932,7 +943,12 @@ export class PostgresStorageProvider implements StorageProvider {
     field: string,
     names: string[],
   ): Promise<Array<{ name: string; unique: boolean; method: string; usable: boolean }>> {
-    const found = await this._pool.query<{ name: string; unique: boolean; method: string; usable: boolean }>(
+    const found = await this._pool.query<{
+      name: string;
+      unique: boolean;
+      method: string;
+      usable: boolean;
+    }>(
       `SELECT i.relname AS name, x.indisunique AS unique, am.amname AS method,
               (x.indisvalid AND x.indisready AND x.indislive AND x.indpred IS NULL AND x.indexprs IS NULL) AS usable
          FROM pg_index x

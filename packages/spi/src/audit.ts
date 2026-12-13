@@ -46,8 +46,16 @@ export interface BulkAuditSummary {
   clientId?: string;
   batchId: string;
   operationCount: number;
-  objects: BulkUpsertCounts;
-  links: BulkUpsertCounts;
+  objects: BulkUpsertCounts & { deleted: number };
+  links: BulkUpsertCounts & { deleted: number; replaced: number; cascaded: number };
+  /** Count of each operation kind in the batch. */
+  operationKinds: {
+    upsertObject: number;
+    upsertLink: number;
+    deleteObject: number;
+    deleteLink: number;
+    replaceExisting: number;
+  };
   objectTypes: string[];
   linkTypes: string[];
   tuples: { minted: number; failed: number };

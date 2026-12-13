@@ -1,14 +1,16 @@
 /**
- * Atomic bulk upsert of objects and links, in set-based statements.
+ * Atomic bulk batch of upserts, soft deletes and re-targets of objects and
+ * links, in set-based statements.
  *
  * One transaction (the caller's) holds the whole batch. Per object type, one
  * statement inserts or updates every row (`jsonb_to_recordset` input,
  * `INSERT ... ON CONFLICT DO UPDATE ... WHERE <changed>`) and writes history
- * for the rows it changed. Per link type: the endpoints are locked and checked,
- * the caller keys are checked against existing links, then one upsert runs.
- * The INSERT ... SELECT orders its rows by key, so every batch takes row locks
- * in the same order. Property values travel only as JSON parameters;
- * identifiers come from the declared schema alone.
+ * for the rows it changed. Deletes lock their live rows in key order, then
+ * soft-delete them; an object delete cascades to its live links. Per link type:
+ * a re-target soft-deletes the other live links from its `fromId`; the
+ * endpoints are locked and checked, the caller keys are checked against
+ * existing links, then one upsert runs. Property values travel only as JSON
+ * parameters; identifiers come from the declared schema alone.
  *
  * Time bounds, set for this transaction only: a statement timeout, a lock
  * timeout, and a transaction timeout. A timeout is refused as a retryable
@@ -19,19 +21,27 @@
  * the operation index, never a key or a value.
  */
 
-import { createHash } from 'node:crypto';
 import type { PoolClient, QueryResult } from 'pg';
 import type {
   BulkCreatedLink,
   BulkMutationResult,
+  BulkOperation,
   BulkUpsertCounts,
-  BulkUpsertOperation,
   LinkTypeDefinition,
   ObjectTypeDefinition,
   OntologySchema,
   RequestContext,
 } from '@openfoundry/spi';
-import { OpenFoundryError, assertUpsertOperationShape, bulkOperationError } from '@openfoundry/spi';
+import {
+  BULK_MAX_CASCADED_LINKS,
+  OpenFoundryError,
+  assertDeleteOperationShape,
+  assertUpsertOperationShape,
+  bulkOperationError,
+  cascadeLimitError,
+  deriveLinkKey,
+  isUpsertOperation,
+} from '@openfoundry/spi';
 import { pgIdent, pgType, snakeCase } from '../schema/type-mapping.js';
 import { tableName, historyTableName } from '../objects/object-crud.js';
 
@@ -40,12 +50,15 @@ function quoteName(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
 }
 
-/** Key of a link upserted without a caller id; the memory provider computes the same. */
-function deriveLinkKey(linkType: string, fromId: string, toId: string): string {
-  return `lk:${createHash('sha256').update(`${linkType}\u0000${fromId}\u0000${toId}`).digest('hex').slice(0, 32)}`;
-}
-
-const SYSTEM_COLUMNS = ['"_tenant_id"', '"_id"', '"_type"', '"_version"', '"_created_at"', '"_updated_at"', '"_deleted_at"'];
+const SYSTEM_COLUMNS = [
+  '"_tenant_id"',
+  '"_id"',
+  '"_type"',
+  '"_version"',
+  '"_created_at"',
+  '"_updated_at"',
+  '"_deleted_at"',
+];
 
 /** Time bounds of one batch: statement, lock, and whole transaction. */
 // set_config(name, value, true) is SET LOCAL; one statement sets all three.
@@ -204,60 +217,244 @@ async function upsertObjectGroup(
   return { created: row.created, updated: row.updated };
 }
 
+/** A link upsert of the batch, as the upsert phase needs it. */
+interface LinkUpsertItem {
+  index: number;
+  key: string;
+  fromId: string;
+  toId: string;
+  properties: Record<string, unknown>;
+  replace: boolean;
+}
+
+interface LinkRow {
+  _id: string;
+  _from_id: string;
+  _to_id: string;
+}
+
+function byText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** Sorts links as the memory provider does: by link type, then key (code-unit order). */
+function sortLinks(rows: BulkCreatedLink[]): BulkCreatedLink[] {
+  return rows.sort((a, b) =>
+    byText(`${a.linkType}\u0000${a.linkId}`, `${b.linkType}\u0000${b.linkId}`),
+  );
+}
+
+function linkOf(linkType: string, row: LinkRow): BulkCreatedLink {
+  return { linkType, linkId: row._id, fromId: row._from_id, toId: row._to_id };
+}
+
 /**
- * Atomic upsert of one batch. Validates everything first (no SQL runs for a
- * malformed batch), then writes object groups by type and link groups by type,
- * all in `q`'s transaction. Throws the batch's error, and the caller rolls back.
+ * Soft-delete the given live rows of a link type, locked in key order first.
+ * Returns the rows that were live (and so were deleted); the rest are unchanged.
+ */
+async function softDeleteLinks(
+  q: PoolClient,
+  ctx: RequestContext,
+  linkTable: string,
+  whereSql: string,
+  params: unknown[],
+  now: string,
+): Promise<LinkRow[]> {
+  const live = await run(
+    q,
+    `SELECT "_id", "_from_id", "_to_id" FROM ${linkTable}
+      WHERE "_tenant_id" = $1 AND "_deleted_at" IS NULL AND ${whereSql}
+      ORDER BY "_id" FOR UPDATE`,
+    [ctx.tenantId, ...params],
+    'link',
+  );
+  const rows = live.rows as LinkRow[];
+  if (rows.length > 0) {
+    await run(
+      q,
+      `UPDATE ${linkTable} SET "_deleted_at" = $3::timestamptz, "_version" = "_version" + 1, "_updated_at" = $3::timestamptz
+        WHERE "_tenant_id" = $1 AND "_id" = ANY($2::text[])`,
+      [ctx.tenantId, rows.map((r) => r._id), now],
+      'link',
+    );
+  }
+  return rows;
+}
+
+/**
+ * Atomic batch of upserts, soft deletes, link deletes and re-targets. Validates
+ * everything first (no SQL runs for a malformed batch), then writes in the fixed
+ * order of spec 4b.3, all in `q`'s transaction: object upserts; explicit link
+ * deletes; object deletes, each with its link cascade; link upserts, each after
+ * its re-target. Throws the batch's error, and the caller rolls back.
  */
 export async function bulkUpsert(
   q: PoolClient,
   ctx: RequestContext,
   schema: OntologySchema,
-  ops: BulkUpsertOperation[],
+  ops: BulkOperation[],
   dataSchema: string,
   compareProperty?: string,
 ): Promise<BulkMutationResult> {
-  // Validation: the same rules, codes and indexes as the memory provider.
+  // 1. Validation: the same rules, codes and indexes as the memory provider.
   const seen = new Set<string>();
-  const objectGroups = new Map<string, Array<{ index: number; id: string; properties: Record<string, unknown> }>>();
-  const linkGroups = new Map<string, Array<{ index: number; key: string; fromId: string; toId: string; properties: Record<string, unknown> }>>();
+  const retarget = new Map<string, boolean>(); // `${linkType}|${fromId}` -> a re-target seen
+  const objectGroups = new Map<
+    string,
+    Array<{ index: number; id: string; properties: Record<string, unknown> }>
+  >();
+  const linkGroups = new Map<string, LinkUpsertItem[]>();
+  const linkDeleteGroups = new Map<string, Array<{ index: number; key: string }>>();
+  const objectDeleteGroups = new Map<string, Array<{ index: number; id: string }>>();
   const objectNames = new Map<string, string[]>();
   const linkNames = new Map<string, string[]>();
+  const hasDeletes = ops.some((op) => op.type === 'deleteObject' || op.type === 'deleteLink');
   ops.forEach((op, index) => {
-    assertUpsertOperationShape(op, index);
-    if (op.type === 'upsertObject') {
-      const def = schema.objectTypes.find((t) => t.name === op.objectType);
-      if (!def) {
-        throw bulkOperationError(index, 'TYPE_NOT_FOUND', 'not_found', `Object type ${op.objectType} is not declared in the schema`);
-      }
-      const names = def.properties.map((p) => p.name);
-      if (compareProperty !== undefined && !names.includes(compareProperty)) {
-        throw bulkOperationError(index, 'VALIDATION_ERROR', 'validation', `compareProperty is not a declared property of ${op.objectType}`);
-      }
-      for (const name of Object.keys(op.properties)) {
-        if (!names.includes(name)) {
-          throw bulkOperationError(index, 'UNKNOWN_PROPERTY', 'validation', `Object type ${op.objectType} has no property ${name}`);
+    if (isUpsertOperation(op)) {
+      assertUpsertOperationShape(op, index);
+      if (op.type === 'upsertObject') {
+        const def = schema.objectTypes.find((t) => t.name === op.objectType);
+        if (!def) {
+          throw bulkOperationError(
+            index,
+            'TYPE_NOT_FOUND',
+            'not_found',
+            `Object type ${op.objectType} is not declared in the schema`,
+          );
         }
-      }
-      // A required property is always sent; with compareProperty, every object carries it.
-      const absent = (name: string): boolean =>
-        op.properties[name] === undefined || op.properties[name] === null;
-      for (const p of def.properties) {
-        if (p.required && absent(p.name)) {
+        const names = def.properties.map((p) => p.name);
+        if (compareProperty !== undefined && !names.includes(compareProperty)) {
           throw bulkOperationError(
             index,
             'VALIDATION_ERROR',
             'validation',
-            `Object type ${op.objectType} requires property ${p.name}`,
+            `compareProperty is not a declared property of ${op.objectType}`,
           );
         }
+        for (const name of Object.keys(op.properties)) {
+          if (!names.includes(name)) {
+            throw bulkOperationError(
+              index,
+              'UNKNOWN_PROPERTY',
+              'validation',
+              `Object type ${op.objectType} has no property ${name}`,
+            );
+          }
+        }
+        // A required property is always sent; with compareProperty, every object carries it.
+        const absent = (name: string): boolean =>
+          op.properties[name] === undefined || op.properties[name] === null;
+        for (const p of def.properties) {
+          if (p.required && absent(p.name)) {
+            throw bulkOperationError(
+              index,
+              'VALIDATION_ERROR',
+              'validation',
+              `Object type ${op.objectType} requires property ${p.name}`,
+            );
+          }
+        }
+        if (compareProperty !== undefined && absent(compareProperty)) {
+          throw bulkOperationError(
+            index,
+            'VALIDATION_ERROR',
+            'validation',
+            `Every object in an upsert batch must carry ${compareProperty}`,
+          );
+        }
+        const key = `o|${op.objectType}:${op.id}`;
+        if (seen.has(key)) {
+          throw bulkOperationError(
+            index,
+            'VALIDATION_ERROR',
+            'validation',
+            `Operation ${index} repeats a key already in this batch`,
+          );
+        }
+        seen.add(key);
+        objectNames.set(op.objectType, names);
+        const group = objectGroups.get(op.objectType) ?? [];
+        group.push({ index, id: op.id, properties: op.properties });
+        objectGroups.set(op.objectType, group);
+      } else {
+        const def = schema.linkTypes.find((t) => t.name === op.linkType);
+        if (!def) {
+          throw bulkOperationError(
+            index,
+            'TYPE_NOT_FOUND',
+            'not_found',
+            `Link type ${op.linkType} is not declared in the schema`,
+          );
+        }
+        const replace = op.replaceExisting === true;
+        if (replace && def.cardinality !== 'MANY_TO_ONE') {
+          throw bulkOperationError(
+            index,
+            'VALIDATION_ERROR',
+            'validation',
+            'replaceExisting applies only to a MANY_TO_ONE link type',
+          );
+        }
+        const names = (def.properties ?? []).map((p) => p.name);
+        for (const name of Object.keys(op.properties ?? {})) {
+          if (!names.includes(name)) {
+            throw bulkOperationError(
+              index,
+              'UNKNOWN_PROPERTY',
+              'validation',
+              `Link type ${op.linkType} has no property ${name}`,
+            );
+          }
+        }
+        const key = op.id ?? deriveLinkKey(op.linkType, op.fromId, op.toId);
+        const seenKey = `l|${op.linkType}:${key}`;
+        if (seen.has(seenKey)) {
+          throw bulkOperationError(
+            index,
+            'VALIDATION_ERROR',
+            'validation',
+            `Operation ${index} repeats a key already in this batch`,
+          );
+        }
+        seen.add(seenKey);
+        const group0 = `${op.linkType}|${op.fromId}`;
+        if (retarget.has(group0) && (replace || retarget.get(group0) === true)) {
+          throw bulkOperationError(
+            index,
+            'VALIDATION_ERROR',
+            'validation',
+            `Operation ${index}: two operations of ${op.linkType} from one object, one of them a re-target`,
+          );
+        }
+        retarget.set(group0, retarget.get(group0) === true || replace);
+        linkNames.set(op.linkType, names);
+        const group = linkGroups.get(op.linkType) ?? [];
+        group.push({
+          index,
+          key,
+          fromId: op.fromId,
+          toId: op.toId,
+          properties: op.properties ?? {},
+          replace,
+        });
+        linkGroups.set(op.linkType, group);
       }
-      if (compareProperty !== undefined && absent(compareProperty)) {
+    } else if (op.type === 'deleteObject') {
+      if (op.mode === 'hard') {
         throw bulkOperationError(
           index,
           'VALIDATION_ERROR',
           'validation',
-          `Every object in an upsert batch must carry ${compareProperty}`,
+          'A hard delete is not part of an atomic batch',
+        );
+      }
+      assertDeleteOperationShape(op, index);
+      if (!schema.objectTypes.some((t) => t.name === op.objectType)) {
+        throw bulkOperationError(
+          index,
+          'TYPE_NOT_FOUND',
+          'not_found',
+          `Object type ${op.objectType} is not declared in the schema`,
         );
       }
       const key = `o|${op.objectType}:${op.id}`;
@@ -265,31 +462,34 @@ export async function bulkUpsert(
         throw bulkOperationError(index, 'VALIDATION_ERROR', 'validation', `Operation ${index} repeats a key already in this batch`);
       }
       seen.add(key);
-      objectNames.set(op.objectType, names);
-      const group = objectGroups.get(op.objectType) ?? [];
-      group.push({ index, id: op.id, properties: op.properties });
-      objectGroups.set(op.objectType, group);
-    } else {
-      const def = schema.linkTypes.find((t) => t.name === op.linkType);
-      if (!def) {
-        throw bulkOperationError(index, 'TYPE_NOT_FOUND', 'not_found', `Link type ${op.linkType} is not declared in the schema`);
+      const group = objectDeleteGroups.get(op.objectType) ?? [];
+      group.push({ index, id: op.id });
+      objectDeleteGroups.set(op.objectType, group);
+    } else if (op.type === 'deleteLink') {
+      assertDeleteOperationShape(op, index);
+      if (!schema.linkTypes.some((t) => t.name === op.linkType)) {
+        throw bulkOperationError(
+          index,
+          'TYPE_NOT_FOUND',
+          'not_found',
+          `Link type ${op.linkType} is not declared in the schema`,
+        );
       }
-      const names = (def.properties ?? []).map((p) => p.name);
-      for (const name of Object.keys(op.properties ?? {})) {
-        if (!names.includes(name)) {
-          throw bulkOperationError(index, 'UNKNOWN_PROPERTY', 'validation', `Link type ${op.linkType} has no property ${name}`);
-        }
-      }
-      const key = op.id ?? deriveLinkKey(op.linkType, op.fromId, op.toId);
-      const seenKey = `l|${op.linkType}:${key}`;
+      const seenKey = `l|${op.linkType}:${op.id}`;
       if (seen.has(seenKey)) {
         throw bulkOperationError(index, 'VALIDATION_ERROR', 'validation', `Operation ${index} repeats a key already in this batch`);
       }
       seen.add(seenKey);
-      linkNames.set(op.linkType, names);
-      const group = linkGroups.get(op.linkType) ?? [];
-      group.push({ index, key, fromId: op.fromId, toId: op.toId, properties: op.properties ?? {} });
-      linkGroups.set(op.linkType, group);
+      const group = linkDeleteGroups.get(op.linkType) ?? [];
+      group.push({ index, key: op.id });
+      linkDeleteGroups.set(op.linkType, group);
+    } else {
+      throw bulkOperationError(
+        index,
+        'VALIDATION_ERROR',
+        'validation',
+        'An atomic batch may hold only upsert, deleteLink and soft deleteObject operations',
+      );
     }
   });
 
@@ -298,10 +498,17 @@ export async function bulkUpsert(
   const now = new Date().toISOString();
   const objectCounts: BulkUpsertCounts = { created: 0, updated: 0, unchanged: 0 };
   const linkCounts: BulkUpsertCounts = { created: 0, updated: 0, unchanged: 0 };
+  if (hasDeletes) {
+    objectCounts.deleted = 0;
+    linkCounts.deleted = 0;
+  }
   const createdByIndex = new Map<number, BulkCreatedLink>();
   const createdLinks: BulkCreatedLink[] = [];
+  const deletedLinks: BulkCreatedLink[] = [];
+  let linksReplaced = 0;
+  let linksCascaded = 0;
 
-  // Objects first, by type. The SQL orders each group's rows by key, so locks are taken in key order.
+  // 2. Object upserts, by type. The SQL orders each group's rows by key, so locks are taken in key order.
   for (const type of [...objectGroups.keys()].sort()) {
     const group = objectGroups.get(type)!;
     const counts = await upsertObjectGroup(q, ctx, type, group, objectNames.get(type)!, schema, dataSchema, compareProperty, now);
@@ -310,7 +517,103 @@ export async function bulkUpsert(
     objectCounts.unchanged += group.length - counts.created - counts.updated;
   }
 
-  // Links, by type. Each: endpoints locked and checked, caller keys checked, upsert.
+  // 3. Explicit link deletes, by link type then key. A link already deleted, or absent, is unchanged.
+  const explicitDeleted: BulkCreatedLink[] = [];
+  for (const linkType of [...linkDeleteGroups.keys()].sort()) {
+    const group = linkDeleteGroups.get(linkType)!;
+    const rows = await softDeleteLinks(
+      q,
+      ctx,
+      tableName(linkType, dataSchema),
+      `"_id" = ANY($2::text[])`,
+      [group.map((g) => g.key)],
+      now,
+    );
+    linkCounts.deleted = (linkCounts.deleted ?? 0) + rows.length;
+    linkCounts.unchanged += group.length - rows.length;
+    for (const r of rows) explicitDeleted.push(linkOf(linkType, r));
+  }
+  deletedLinks.push(...sortLinks(explicitDeleted));
+
+  // 4. Object deletes, by type. Each deleted object's live links are cascaded: the
+  // links of every declared link type with it as an endpoint. The cascade is
+  // gathered and counted over the whole batch before any of it is written, so
+  // a batch over the cap is refused with nothing written.
+  const deletedByType = new Map<string, string[]>();
+  for (const type of [...objectDeleteGroups.keys()].sort()) {
+    const group = objectDeleteGroups.get(type)!;
+    const table = tableName(type, dataSchema);
+    const history = historyTableName(type, dataSchema);
+    const props = propColumns(
+      (schema.objectTypes.find((t) => t.name === type)?.properties ?? []).map((p) => p.name),
+      schema,
+      'object',
+      type,
+    );
+    const allCols = [...SYSTEM_COLUMNS, ...props.map((p) => p.col)];
+    const ids = group.map((g) => g.id);
+    const live = await run(
+      q,
+      `SELECT "_id" FROM ${table} WHERE "_tenant_id" = $1 AND "_id" = ANY($2::text[]) AND "_deleted_at" IS NULL ORDER BY "_id" FOR UPDATE`,
+      [ctx.tenantId, ids],
+      'object',
+    );
+    const liveIds = (live.rows as Array<{ _id: string }>).map((r) => r._id);
+    objectCounts.deleted = (objectCounts.deleted ?? 0) + liveIds.length;
+    objectCounts.unchanged += group.length - liveIds.length;
+    if (liveIds.length === 0) continue;
+    deletedByType.set(type, liveIds);
+    await run(
+      q,
+      `WITH up AS (
+         UPDATE ${table} AS t
+            SET "_deleted_at" = $3::timestamptz, "_version" = t."_version" + 1, "_updated_at" = $3::timestamptz
+          WHERE t."_tenant_id" = $1 AND t."_id" = ANY($2::text[]) AND t."_deleted_at" IS NULL
+         RETURNING t.*
+       )
+       INSERT INTO ${history} (${allCols.join(', ')}) SELECT ${allCols.join(', ')} FROM up`,
+      [ctx.tenantId, liveIds, now],
+      'object',
+    );
+  }
+
+  // 4b. Gather the cascade of every deleted object, over every declared link type it touches.
+  const cascadePlan: Array<{ linkType: string; rows: LinkRow[] }> = [];
+  for (const linkType of schema.linkTypes.map((t) => t.name).sort()) {
+    const def = schema.linkTypes.find((t) => t.name === linkType)!;
+    const fromIds = deletedByType.get(def.fromType) ?? [];
+    const toIds = deletedByType.get(def.toType) ?? [];
+    if (fromIds.length === 0 && toIds.length === 0) continue;
+    const found = await run(
+      q,
+      `SELECT "_id", "_from_id", "_to_id" FROM ${tableName(linkType, dataSchema)}
+        WHERE "_tenant_id" = $1 AND "_deleted_at" IS NULL
+          AND ("_from_id" = ANY($2::text[]) OR "_to_id" = ANY($3::text[]))
+        ORDER BY "_id" FOR UPDATE`,
+      [ctx.tenantId, fromIds, toIds],
+      'link',
+    );
+    const rows = found.rows as LinkRow[];
+    if (rows.length > 0) cascadePlan.push({ linkType, rows });
+  }
+  const cascadeCount = cascadePlan.reduce((n, p) => n + p.rows.length, 0);
+  if (cascadeCount > BULK_MAX_CASCADED_LINKS) throw cascadeLimitError(cascadeCount);
+  const cascaded: BulkCreatedLink[] = [];
+  for (const plan of cascadePlan) {
+    await run(
+      q,
+      `UPDATE ${tableName(plan.linkType, dataSchema)} SET "_deleted_at" = $3::timestamptz, "_version" = "_version" + 1, "_updated_at" = $3::timestamptz
+        WHERE "_tenant_id" = $1 AND "_id" = ANY($2::text[])`,
+      [ctx.tenantId, plan.rows.map((r) => r._id), now],
+      'link',
+    );
+    for (const r of plan.rows) cascaded.push(linkOf(plan.linkType, r));
+  }
+  linksCascaded = cascaded.length;
+  deletedLinks.push(...sortLinks(cascaded));
+
+  // 5. Link upserts, by type. A re-target first soft-deletes the other live links
+  // from its `fromId`; then the endpoints, the caller keys and the upsert, as before.
   for (const linkType of [...linkGroups.keys()].sort()) {
     const group = linkGroups.get(linkType)!;
     const def = schema.linkTypes.find((t) => t.name === linkType)!;
@@ -319,7 +622,35 @@ export async function bulkUpsert(
     const toTable = tableName(def.toType, dataSchema);
     const linkTable = tableName(linkType, dataSchema);
 
-    // 1. Endpoints exist, live in this tenant, and are locked until commit.
+    // 5a. Re-target: the live links from each replacing operation's fromId, other than its own key.
+    const replacing = group.filter((l) => l.replace);
+    if (replacing.length > 0) {
+      const keep = new Set(replacing.map((l) => `${l.fromId}\u0000${l.key}`));
+      const found = await run(
+        q,
+        `SELECT "_id", "_from_id", "_to_id" FROM ${linkTable}
+          WHERE "_tenant_id" = $1 AND "_deleted_at" IS NULL AND "_from_id" = ANY($2::text[])
+          ORDER BY "_id" FOR UPDATE`,
+        [ctx.tenantId, [...new Set(replacing.map((l) => l.fromId))]],
+        'link',
+      );
+      const victims = (found.rows as LinkRow[]).filter(
+        (r) => !keep.has(`${r._from_id}\u0000${r._id}`),
+      );
+      if (victims.length > 0) {
+        await run(
+          q,
+          `UPDATE ${linkTable} SET "_deleted_at" = $3::timestamptz, "_version" = "_version" + 1, "_updated_at" = $3::timestamptz
+            WHERE "_tenant_id" = $1 AND "_id" = ANY($2::text[])`,
+          [ctx.tenantId, victims.map((r) => r._id), now],
+          'link',
+        );
+      }
+      linksReplaced += victims.length;
+      deletedLinks.push(...sortLinks(victims.map((r) => linkOf(linkType, r))));
+    }
+
+    // 5b. Endpoints exist, live in this tenant, and are locked until commit.
     const endpointFound = async (table: string, ids: string[]): Promise<Set<string>> => {
       const r = await run(
         q,
@@ -340,7 +671,7 @@ export async function bulkUpsert(
       });
     }
 
-    // 2. A caller key already used by a link with other endpoints is refused. A
+    // 5c. A caller key already used by a link with other endpoints is refused. A
     // link found soft-deleted is being revived: its key is noted, for the tuples.
     const byKey = new Map(group.map((l) => [l.key, l]));
     const existing = await run(
@@ -350,7 +681,12 @@ export async function bulkUpsert(
       'link',
     );
     const revivedKeys = new Set<string>();
-    for (const row of existing.rows as Array<{ _id: string; _from_id: string; _to_id: string; _deleted_at: unknown }>) {
+    for (const row of existing.rows as Array<{
+      _id: string;
+      _from_id: string;
+      _to_id: string;
+      _deleted_at: unknown;
+    }>) {
       const op = byKey.get(row._id)!;
       if (row._from_id !== op.fromId || row._to_id !== op.toId) {
         throw bulkOperationError(op.index, 'LINK_KEY_CONFLICT', 'conflict', `Operation ${op.index}: ${linkType} key already joins other objects`);
@@ -358,7 +694,7 @@ export async function bulkUpsert(
       if (row._deleted_at !== null && row._deleted_at !== undefined) revivedKeys.add(row._id);
     }
 
-    // 3. Upsert, rows in key order.
+    // 5d. Upsert, rows in key order.
     const props = propColumns(names, schema, 'link', linkType);
     const recordCols = ['"_id" text', '"_from_id" text', '"_to_id" text', ...props.map((p) => `${quoteName(p.name)} ${p.pgType}`)].join(', ');
     const columns = [
@@ -387,12 +723,17 @@ export async function bulkUpsert(
         WHERE ${changed} OR l."_deleted_at" IS NOT NULL
       RETURNING l."_id", l."_from_id", l."_to_id", l."_version"`;
     const records = [...group]
-      .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+      .sort((a, b) => byText(a.key, b.key))
       .map((l) => {
         const rec: Record<string, unknown> = { _id: l.key, _from_id: l.fromId, _to_id: l.toId };
         for (const p of props) {
           // A declared link `id` is the key; the batch cannot set it (shape rule).
-          rec[p.name] = p.name === 'id' ? l.key : (Object.hasOwn(l.properties, p.name) && l.properties[p.name] !== undefined ? l.properties[p.name] : null);
+          rec[p.name] =
+            p.name === 'id'
+              ? l.key
+              : Object.hasOwn(l.properties, p.name) && l.properties[p.name] !== undefined
+                ? l.properties[p.name]
+                : null;
         }
         return rec;
       });
@@ -407,7 +748,7 @@ export async function bulkUpsert(
     linkCounts.updated += updatedHere;
     linkCounts.unchanged += group.length - createdKeys.size - updatedHere;
 
-    // 4. Race guard: a link with this key and other endpoints committed after step 2.
+    // 5e. Race guard: a link with this key and other endpoints committed after 5c.
     const clash = await run(
       q,
       `SELECT l."_id" FROM ${linkTable} AS l
@@ -440,6 +781,13 @@ export async function bulkUpsert(
     accepted: ops.length,
     failed: 0,
     errors: [],
-    upsert: { objects: objectCounts, links: linkCounts, createdLinks },
+    upsert: {
+      objects: objectCounts,
+      links: linkCounts,
+      createdLinks,
+      linksReplaced,
+      linksCascaded,
+      deletedLinks,
+    },
   };
 }

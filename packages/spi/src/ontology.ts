@@ -45,16 +45,7 @@ export type FilterExpression = FieldPredicate | LogicalPredicate;
 export interface FieldPredicate {
   field: string;
   operator:
-    | 'eq'
-    | 'neq'
-    | 'gt'
-    | 'gte'
-    | 'lt'
-    | 'lte'
-    | 'in'
-    | 'contains'
-    | 'startsWith'
-    | 'exists';
+    'eq' | 'neq' | 'gt' | 'gte' | 'lt' | 'lte' | 'in' | 'contains' | 'startsWith' | 'exists';
   value?: unknown;
 }
 
@@ -142,6 +133,11 @@ export type BulkOperation =
   | { type: 'updateObject'; objectType: string; id: string; properties: Record<string, unknown> }
   | { type: 'deleteObject'; objectType: string; id: string; mode: 'soft' | 'hard' }
   /**
+   * Soft-delete the link with this key. A delete of an absent or deleted link
+   * is `unchanged`. The route resolves a `from`/`to` form to the derived key.
+   */
+  | { type: 'deleteLink'; linkType: string; id: string }
+  /**
    * Create the object with this id, or replace its declared properties with
    * these (a declared property not given becomes null). Unchanged objects are
    * not written and get no version.
@@ -150,6 +146,8 @@ export type BulkOperation =
   /**
    * Create the link, or replace its declared properties. The key is `id` when
    * given, otherwise a deterministic key of the link type and endpoints.
+   * `replaceExisting` (MANY_TO_ONE only) first soft-deletes the other live links
+   * of this type from `fromId`, so the link re-targets.
    */
   | {
       type: 'upsertLink';
@@ -158,12 +156,15 @@ export type BulkOperation =
       toId: string;
       id?: string;
       properties?: Record<string, unknown>;
+      replaceExisting?: boolean;
     };
 
 export interface BulkUpsertCounts {
   created: number;
   updated: number;
   unchanged: number;
+  /** Present when the batch holds a delete operation. */
+  deleted?: number;
 }
 
 /** A link an upsert batch created (not updated, not unchanged). */
@@ -184,6 +185,12 @@ export interface BulkMutationResult {
     links: BulkUpsertCounts;
     /** In operation order. */
     createdLinks: BulkCreatedLink[];
+    /** Live links soft-deleted by `replaceExisting`. */
+    linksReplaced: number;
+    /** Live links soft-deleted by the cascade of a deleted object. */
+    linksCascaded: number;
+    /** Links soft-deleted by a deleteLink, a replace or a cascade: operation order, then key order. */
+    deletedLinks: BulkCreatedLink[];
   };
 }
 
@@ -284,10 +291,7 @@ export interface HealthStatus {
 }
 
 export type ReplicationCapability =
-  | 'NONE'
-  | 'STREAMING_REPLICATION'
-  | 'POINT_IN_TIME_RECOVERY'
-  | 'BOTH';
+  'NONE' | 'STREAMING_REPLICATION' | 'POINT_IN_TIME_RECOVERY' | 'BOTH';
 
 export interface StorageCapabilities {
   supportsTransactions: boolean;

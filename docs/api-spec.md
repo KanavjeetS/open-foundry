@@ -152,9 +152,22 @@ types must be too. Otherwise startup fails, naming the variable or the missing e
 - A soft-deleted row sent again is revived (`updated`).
 - A link key is its `id` when given, otherwise a deterministic key derived from the
   link type and its two endpoints.
-- No delete operation exists on this route.
+- `deleteObject` (`op`, `type`, `id`) soft-deletes a live object and cascades to its live
+  links in both directions. There is no hard delete. `deleteLink` (`op`, `linkType`, and
+  either `id` or both `from` and `to`) soft-deletes one link; its `from`/`to` form uses the
+  derived key. Deleting an absent or already deleted row is `unchanged`, not an error.
+- `upsertLink` takes `"replaceExisting": true` on a MANY_TO_ONE link type: the other live
+  links of that type from the same `from` are soft-deleted in the same transaction (a
+  re-target). On any other cardinality it is `INVALID_VALUE`.
+- A cascade over 10,000 links refuses the whole batch with `413 CASCADE_LIMIT_EXCEEDED`.
+  Split the batch.
+- Deletes and re-targets are refused with `TYPE_NOT_ALLOWED` on a tuple link type, and a
+  delete of an object type that is an endpoint of one: tuple revocation is not built yet.
+- Operation order inside the batch is fixed: object upserts, explicit link deletes, object
+  deletes with their cascade, then link upserts (each after its re-target).
 
-`200` returns `{"data":{"batchId","objects":{created,updated,unchanged},"links":{...},"tuples":{"minted","failed"}}}`.
+`200` returns `{"data":{"batchId","objects":{created,updated,unchanged,deleted},"links":{created,updated,unchanged,deleted,replaced,cascaded},"tuples":{"minted","failed"}}}`.
+`deleted`, `replaced` and `cascaded` are `0` when unused.
 
 Errors use the standard envelope, and every error carries the request's `traceId`. A
 `400` carries `details.errorCount` and the first 20 entries of `details.errors` as
@@ -169,7 +182,11 @@ reported first may differ between the Postgres and memory providers.
 | Status | Code | Cause |
 |---|---|---|
 | 400 | `VALIDATION_ERROR` | Any validation issue, including a required property missing, `compareProperty` missing on an object, a NUL or lone surrogate in text, or a value of the wrong type. Nothing is written. |
-| 400 | `TYPE_NOT_ALLOWED` | The batch names a type outside `BULK_UPSERT_TYPES`. Nothing is written. |
+| 400 | `TYPE_NOT_ALLOWED` | The batch names a type outside `BULK_UPSERT_TYPES`, or a delete or re-target on a tuple link type. Nothing is written. |
+| 400 | `INVALID_OPERATION` | A `deleteLink` with both or neither of `id` and `from`/`to`, or an unknown `op`. |
+| 400 | `INVALID_VALUE` | `replaceExisting` is not a boolean, or is set on a link type that is not MANY_TO_ONE. |
+| 400 | `DUPLICATE_KEY` | The same row twice in a batch (across upserts and deletes), or two operations from one object of which one is a re-target. |
+| 413 | `CASCADE_LIMIT_EXCEEDED` | The deletes would cascade more than 10,000 links. Nothing is written. |
 | 400 | `LINK_ENDPOINT_NOT_FOUND` | A link endpoint is missing or soft-deleted in the tenant. |
 | 401 | `UNAUTHENTICATED` | No Bearer token (required even in development), or an invalid token. |
 | 403 | `FORBIDDEN` | The token's `azp` is not allowed, its tenant is not in `BULK_UPSERT_TENANTS`, or the role is missing. A denied audit record is written at most once per principal per minute. |
@@ -202,8 +219,9 @@ is written. Tuples are minted only for a single bulk tenant (see Configuration).
 ### Audit
 
 One audit record per batch, written after the commit, also for `400`, `403` and `409`
-responses. It records `actor.type = connector`, the counts, the object and link type
-names, the tuple counts and the error codes. It holds no object or link ids and no property
+responses. It records `actor.type = connector`, the counts (with the delete, replace and cascade
+counts), the count of each operation kind, the object and link type names, the tuple
+counts and the error codes. It holds no object or link ids and no property
 values; it does record the batch id and the actor id.
 A `413` is not audited, because no batch was accepted for processing. A caller refused
 at the gate gets at most one denied record per principal per minute, so a refused

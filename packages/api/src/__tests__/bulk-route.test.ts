@@ -752,8 +752,8 @@ describe('POST /api/v1/bulk/upsert', () => {
     expect(r.status).toBe(200);
     expect(r.body.data).toEqual({
       batchId: 'b-a13',
-      objects: { created: 2, updated: 0, unchanged: 0 },
-      links: { created: 0, updated: 0, unchanged: 0 },
+      objects: { created: 2, updated: 0, unchanged: 0, deleted: 0 },
+      links: { created: 0, updated: 0, unchanged: 0, deleted: 0, replaced: 0, cascaded: 0 },
       tuples: { minted: 0, failed: 0 },
     });
 
@@ -772,10 +772,17 @@ describe('POST /api/v1/bulk/upsert', () => {
       clientId: 'ct-bridge',
       batchId: 'b-a13',
       operationCount: 2,
-      objects: { created: 2, updated: 0, unchanged: 0 },
-      links: { created: 0, updated: 0, unchanged: 0 },
+      objects: { created: 2, updated: 0, unchanged: 0, deleted: 0 },
+      links: { created: 0, updated: 0, unchanged: 0, deleted: 0, replaced: 0, cascaded: 0 },
       objectTypes: ['Invoice', 'Supplier'],
       linkTypes: [],
+      operationKinds: {
+        upsertObject: 2,
+        upsertLink: 0,
+        deleteObject: 0,
+        deleteLink: 0,
+        replaceExisting: 0,
+      },
       tuples: { minted: 0, failed: 0 },
     });
     expect(JSON.stringify(rec)).not.toContain(SECRET);
@@ -787,7 +794,7 @@ describe('POST /api/v1/bulk/upsert', () => {
 
     const again = await post(h, body);
     expect(again.status).toBe(200);
-    expect(again.body.data.objects).toEqual({ created: 0, updated: 0, unchanged: 1 });
+    expect(again.body.data.objects).toEqual({ created: 0, updated: 0, unchanged: 1, deleted: 0 });
     expect(h.auditStore.all()).toHaveLength(2);
   });
 
@@ -1356,6 +1363,259 @@ describe('POST /api/v1/bulk/upsert: stage C review fixes', () => {
       expect(await res.json()).toEqual({ body: { a: 1 } });
     } finally {
       await bare.close();
+    }
+  });
+});
+
+// Deletes, deleteLink and replaceExisting on the same route (spec 4b.8, A20-A30).
+
+// CONFIG lists BilledBy as a tuple link type, which makes Invoice and Supplier
+// tuple endpoints: their deletes are refused (A25). These cases need no tuples.
+const NO_TUPLE_CONFIG: BulkRouteConfig = parseBulkConfig({
+  BULK_UPSERT_CLIENT_IDS: 'ct-bridge',
+  BULK_UPSERT_TENANTS: 'ct',
+  BULK_UPSERT_TYPES: 'Invoice,Supplier,BilledBy,Tagged',
+})!;
+
+function deleteObjectOp(type: string, id: string, extra: Record<string, unknown> = {}) {
+  return { op: 'deleteObject', type, id, ...extra };
+}
+
+function deleteLinkOp(linkType: string, ref: { id: string } | { from: string; to: string }) {
+  return { op: 'deleteLink', linkType, ...ref };
+}
+
+describe('POST /api/v1/bulk/upsert: deletes and re-targets', () => {
+  let h: Harness;
+
+  beforeEach(async () => {
+    h = await startHarness({ cfg: NO_TUPLE_CONFIG });
+  });
+
+  afterEach(async () => {
+    await h.close();
+  });
+
+  it('A20 delete ops pass the gate only for the allowed client, tenant and role (403 otherwise, audited)', async () => {
+    const body = batch('b-a20', [deleteObjectOp('Invoice', 'inv.a20.1')]);
+    expect((await post(h, body, { token: 'token-other-client' })).status).toBe(403);
+    expect((await post(h, body, { token: 'token-no-role' })).status).toBe(403);
+    expect(h.bulkSpy).not.toHaveBeenCalled();
+    // Both refused tokens name the same principal, so the second denial in the minute is throttled (B7).
+    expect(h.auditStore.all().map((rec) => rec.detail.result)).toEqual(['denied']);
+    expect((await post(h, body)).status).toBe(200);
+  });
+
+  it('A21 a delete of a type outside BULK_UPSERT_TYPES is TYPE_NOT_ALLOWED and storage is not called', async () => {
+    const narrow = parseBulkConfig({
+      BULK_UPSERT_CLIENT_IDS: 'ct-bridge',
+      BULK_UPSERT_TENANTS: 'ct',
+      BULK_UPSERT_TYPES: 'Invoice,BilledBy',
+    })!;
+    const scoped = await startHarness({ cfg: narrow });
+    try {
+      const obj = await post(scoped, batch('b-a21a', [deleteObjectOp('Supplier', 'sup.a21.1')]));
+      expect(obj.status).toBe(400);
+      expect(errorCodes(obj)).toContain('TYPE_NOT_ALLOWED');
+      const link = await post(scoped, batch('b-a21b', [deleteLinkOp('Tagged', { id: 'tag-a21' })]));
+      expect(link.status).toBe(400);
+      expect(errorCodes(link)).toContain('TYPE_NOT_ALLOWED');
+      expect(scoped.bulkSpy).not.toHaveBeenCalled();
+    } finally {
+      await scoped.close();
+    }
+  });
+
+  it('A22 mode, properties or tenantId on a delete is refused with 400 (UNKNOWN_FIELD / TENANT_IN_BODY)', async () => {
+    const mode = await post(
+      h,
+      batch('b-a22a', [deleteObjectOp('Invoice', 'inv.a22.1', { mode: 'hard' })]),
+    );
+    expect(mode.status).toBe(400);
+    expect(errorCodes(mode)).toContain('UNKNOWN_FIELD');
+
+    const props = await post(
+      h,
+      batch('b-a22b', [deleteObjectOp('Invoice', 'inv.a22.1', { properties: {} })]),
+    );
+    expect(props.status).toBe(400);
+    expect(errorCodes(props)).toContain('UNKNOWN_FIELD');
+
+    const tenant = await post(
+      h,
+      batch('b-a22c', [deleteObjectOp('Invoice', 'inv.a22.1', { tenantId: 'other' })]),
+    );
+    expect(tenant.status).toBe(400);
+    expect(errorCodes(tenant)).toContain('TENANT_IN_BODY');
+    expect(h.bulkSpy).not.toHaveBeenCalled();
+  });
+
+  it('A23 deleteLink with both or neither of id and from/to is INVALID_OPERATION', async () => {
+    const both = await post(
+      h,
+      batch('b-a23a', [
+        { op: 'deleteLink', linkType: 'Tagged', id: 'tag-a23', from: 'inv.a23.1', to: 'sup.a23.1' },
+      ]),
+    );
+    expect(both.status).toBe(400);
+    expect(errorCodes(both)).toContain('INVALID_OPERATION');
+
+    const neither = await post(h, batch('b-a23b', [{ op: 'deleteLink', linkType: 'Tagged' }]));
+    expect(neither.status).toBe(400);
+    expect(errorCodes(neither)).toContain('INVALID_OPERATION');
+    expect(h.bulkSpy).not.toHaveBeenCalled();
+  });
+
+  it('A24 replaceExisting that is not a boolean, or sits on a non-MANY_TO_ONE type, is INVALID_VALUE', async () => {
+    const notBool = await post(
+      h,
+      batch('b-a24a', [linkOp('BilledBy', 'inv.a24.1', 'sup.a24.1', { replaceExisting: 'yes' })]),
+    );
+    expect(notBool.status).toBe(400);
+    expect(notBool.body.error.details.errors).toEqual([
+      expect.objectContaining({ code: 'INVALID_VALUE', field: 'replaceExisting' }),
+    ]);
+
+    const notOne = await post(
+      h,
+      batch('b-a24b', [linkOp('Tagged', 'inv.a24.1', 'sup.a24.1', { replaceExisting: true })]),
+    );
+    expect(notOne.status).toBe(400);
+    expect(notOne.body.error.details.errors).toEqual([
+      expect.objectContaining({ code: 'INVALID_VALUE', field: 'replaceExisting' }),
+    ]);
+    expect(h.bulkSpy).not.toHaveBeenCalled();
+  });
+
+  it('A25 with a tuple link type configured, a delete or re-target on it, and a delete of its endpoint type, are TYPE_NOT_ALLOWED', async () => {
+    // CONFIG: BilledBy is the tuple link type; Invoice and Supplier are its endpoints.
+    const tupled = await startHarness();
+    try {
+      const linkDelete = await post(
+        tupled,
+        batch('b-a25a', [deleteLinkOp('BilledBy', { id: 'bb-a25' })]),
+      );
+      expect(linkDelete.status).toBe(400);
+      expect(errorCodes(linkDelete)).toContain('TYPE_NOT_ALLOWED');
+
+      const retarget = await post(
+        tupled,
+        batch('b-a25b', [linkOp('BilledBy', 'inv.a25.1', 'sup.a25.1', { replaceExisting: true })]),
+      );
+      expect(retarget.status).toBe(400);
+      expect(errorCodes(retarget)).toContain('TYPE_NOT_ALLOWED');
+
+      const endpoint = await post(
+        tupled,
+        batch('b-a25c', [deleteObjectOp('Supplier', 'sup.a25.1')]),
+      );
+      expect(endpoint.status).toBe(400);
+      expect(errorCodes(endpoint)).toContain('TYPE_NOT_ALLOWED');
+      expect(tupled.bulkSpy).not.toHaveBeenCalled();
+    } finally {
+      await tupled.close();
+    }
+  });
+
+  it('A26 a delete with a cascade writes one audit record with the new counts and no id or value', async () => {
+    await post(
+      h,
+      batch('b-a26-setup', [
+        invoiceOp('inv.secret-a26.1'),
+        supplierOp('sup.a26.1'),
+        linkOp('Tagged', 'inv.secret-a26.1', 'sup.a26.1'),
+      ]),
+    );
+    const r = await post(h, batch('b-a26', [deleteObjectOp('Invoice', 'inv.secret-a26.1')]));
+    expect(r.status).toBe(200);
+    expect(r.body.data.objects).toEqual({ created: 0, updated: 0, unchanged: 0, deleted: 1 });
+    expect(r.body.data.links).toEqual({
+      created: 0,
+      updated: 0,
+      unchanged: 0,
+      deleted: 0,
+      replaced: 0,
+      cascaded: 1,
+    });
+    expect(r.text).not.toContain('secret-a26');
+
+    const rec = h.auditStore.all().at(-1)!;
+    expect(rec.detail.result).toBe('success');
+    expect(rec.detail.bulk).toMatchObject({
+      batchId: 'b-a26',
+      operationCount: 1,
+      objectTypes: ['Invoice'],
+      linkTypes: ['Tagged'],
+      objects: { created: 0, updated: 0, unchanged: 0, deleted: 1 },
+      links: { created: 0, updated: 0, unchanged: 0, deleted: 0, replaced: 0, cascaded: 1 },
+      operationKinds: {
+        upsertObject: 0,
+        upsertLink: 0,
+        deleteObject: 1,
+        deleteLink: 0,
+        replaceExisting: 0,
+      },
+    });
+    expect(JSON.stringify(rec)).not.toContain('secret-a26');
+  });
+
+  it('A27 a replayed delete batch is 200 with every row unchanged, and writes a second audit record', async () => {
+    await post(h, batch('b-a27-setup', [invoiceOp('inv.a27.1')]));
+    const body = batch('b-a27', [deleteObjectOp('Invoice', 'inv.a27.1')]);
+    expect((await post(h, body)).status).toBe(200);
+    const again = await post(h, body);
+    expect(again.status).toBe(200);
+    expect(again.body.data.objects).toEqual({ created: 0, updated: 0, unchanged: 1, deleted: 0 });
+    expect(h.auditStore.all().filter((rec) => rec.detail.bulk?.batchId === 'b-a27')).toHaveLength(
+      2,
+    );
+  });
+
+  it('A28 every response carries the new count keys as 0 when unused, and an upsert-only batch keeps its counts', async () => {
+    const r = await post(h, batch('b-a28', [invoiceOp('inv.a28.1')]));
+    expect(r.status).toBe(200);
+    expect(r.body.data.objects).toEqual({ created: 1, updated: 0, unchanged: 0, deleted: 0 });
+    expect(r.body.data.links).toEqual({
+      created: 0,
+      updated: 0,
+      unchanged: 0,
+      deleted: 0,
+      replaced: 0,
+      cascaded: 0,
+    });
+  });
+
+  it('A29 1,001 operations including deletes are 413 and storage is not called', async () => {
+    const ops = Array.from({ length: 1001 }, (_, i) =>
+      i % 2 === 0 ? deleteObjectOp('Invoice', `inv.a29.${i}`) : invoiceOp(`inv.a29.${i}`),
+    );
+    const r = await post(h, batch('b-a29', ops));
+    expect(r.status).toBe(413);
+    expect(r.body.error.code).toBe('BATCH_TOO_LARGE');
+    expect(h.bulkSpy).not.toHaveBeenCalled();
+  });
+
+  it('A30 a cascade over 10,000 links is refused with 413 CASCADE_LIMIT_EXCEEDED and one error audit record', async () => {
+    const storage = new MemoryStorageProvider();
+    await storage.applySchema(CTX, toOntologySchema(PARSED));
+    vi.spyOn(storage, 'bulkMutate').mockRejectedValue(
+      new OpenFoundryError({
+        code: 'CASCADE_LIMIT_EXCEEDED',
+        category: 'validation',
+        message: 'Batch refused: the cascade would delete more than 10000 links',
+        details: { operationIndex: 0, code: 'CASCADE_LIMIT_EXCEEDED' },
+      }),
+    );
+    const failing = await startHarness({ storage, cfg: NO_TUPLE_CONFIG });
+    try {
+      const r = await post(failing, batch('b-a30', [deleteObjectOp('Invoice', 'inv.a30.1')]));
+      expect(r.status).toBe(413);
+      expect(r.body.error.code).toBe('CASCADE_LIMIT_EXCEEDED');
+      const last = failing.auditStore.all().at(-1)!;
+      expect(last.detail.result).toBe('error');
+      expect(last.detail.bulk!.errorCodes).toEqual(['CASCADE_LIMIT_EXCEEDED']);
+    } finally {
+      await failing.close();
     }
   });
 });

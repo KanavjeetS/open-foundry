@@ -8,13 +8,45 @@
  * `{ operationIndex, code }`. Messages never contain a property value.
  */
 
+import { createHash } from 'node:crypto';
 import { OpenFoundryError, type ErrorCategory } from './errors.js';
 import type { BulkMutationRequest, BulkOperation } from './ontology.js';
 
 export type BulkUpsertOperation = Extract<BulkOperation, { type: 'upsertObject' | 'upsertLink' }>;
+export type BulkDeleteOperation = Extract<BulkOperation, { type: 'deleteObject' | 'deleteLink' }>;
 
 export function isUpsertOperation(op: BulkOperation): op is BulkUpsertOperation {
   return op.type === 'upsertObject' || op.type === 'upsertLink';
+}
+
+/**
+ * Operations an atomic batch may hold: the upserts, deleteLink, and a soft
+ * deleteObject. A hard delete is never atomic.
+ */
+export function isAtomicOperation(op: BulkOperation): boolean {
+  if (op.type === 'deleteObject') return op.mode === 'soft';
+  return op.type === 'upsertObject' || op.type === 'upsertLink' || op.type === 'deleteLink';
+}
+
+/** Most links one batch may cascade-delete, over all of its deleted objects. Above it the whole batch is refused. */
+export const BULK_MAX_CASCADED_LINKS = 10_000;
+
+export function cascadeLimitError(cascaded: number): OpenFoundryError {
+  return bulkOperationError(
+    -1,
+    'CASCADE_LIMIT_EXCEEDED',
+    'validation',
+    `The batch would cascade-delete ${cascaded} links; the limit is ${BULK_MAX_CASCADED_LINKS}`,
+    { cascaded, limit: BULK_MAX_CASCADED_LINKS },
+  );
+}
+
+/**
+ * The key of a link written without an `id`: `lk:` and 32 hex digits of the
+ * sha256 of its type and endpoints. Every provider and the route use this.
+ */
+export function deriveLinkKey(linkType: string, fromId: string, toId: string): string {
+  return `lk:${createHash('sha256').update(`${linkType}\u0000${fromId}\u0000${toId}`).digest('hex').slice(0, 32)}`;
 }
 
 /** A batch-level or per-operation error; `operationIndex` is -1 for the batch. */
@@ -41,13 +73,13 @@ export function bulkOperationError(
 export function assertUpsertBatch(request: BulkMutationRequest): boolean {
   const ops = request.operations;
   if (request.atomic === true) {
-    const other = ops.findIndex((op) => !isUpsertOperation(op));
+    const other = ops.findIndex((op) => !isAtomicOperation(op));
     if (other !== -1) {
       throw bulkOperationError(
         other,
         'VALIDATION_ERROR',
         'validation',
-        'An atomic batch may hold only upsert operations',
+        'An atomic batch may hold only upsert, deleteLink and soft deleteObject operations',
       );
     }
     return true;
@@ -59,6 +91,15 @@ export function assertUpsertBatch(request: BulkMutationRequest): boolean {
       'VALIDATION_ERROR',
       'validation',
       'Upsert operations require atomic: true',
+    );
+  }
+  const firstLinkDelete = ops.findIndex((op) => op.type === 'deleteLink');
+  if (firstLinkDelete !== -1) {
+    throw bulkOperationError(
+      firstLinkDelete,
+      'VALIDATION_ERROR',
+      'validation',
+      'deleteLink requires atomic: true',
     );
   }
   if (request.compareProperty !== undefined) {
@@ -94,6 +135,16 @@ function requireProperties(value: unknown, index: number): void {
   }
 }
 
+/** Shape of one delete operation: non-empty type and id. A delete carries no properties. */
+export function assertDeleteOperationShape(op: BulkDeleteOperation, index: number): void {
+  if (op.type === 'deleteObject') {
+    requireId(op.objectType, 'objectType', index);
+  } else {
+    requireId(op.linkType, 'linkType', index);
+  }
+  requireId(op.id, 'id', index);
+}
+
 /**
  * Shape of one upsert operation: non-empty ids, object-valued properties, and
  * no system property (`_` prefix). A link's `id` property is refused: the key
@@ -111,6 +162,14 @@ export function assertUpsertOperationShape(op: BulkUpsertOperation, index: numbe
     if (op.id !== undefined) requireId(op.id, 'id', index);
     properties = op.properties;
     if (properties !== undefined) requireProperties(properties, index);
+    if (op.replaceExisting !== undefined && typeof op.replaceExisting !== 'boolean') {
+      throw bulkOperationError(
+        index,
+        'VALIDATION_ERROR',
+        'validation',
+        `Operation ${index}: replaceExisting must be a boolean`,
+      );
+    }
   }
   for (const key of Object.keys(properties ?? {})) {
     if (key.startsWith('_') || (op.type === 'upsertLink' && key === 'id')) {
