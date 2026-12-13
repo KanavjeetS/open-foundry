@@ -119,12 +119,14 @@ const SYSTEM_FIELD_PREFIXES = new Set([
 /**
  * Strip system fields from an object snapshot before using it in compensation.
  * Storage providers manage these fields internally; including them in an
- * updateObject() call can cause column-mapping errors.
+ * updateObject() call can cause column-mapping errors. The `id` key is the
+ * addIdAlias copy of `_id`, not stored data (Postgres object tables have no
+ * `id` column), so it is dropped too.
  */
 function stripSystemFields(obj: Record<string, unknown>): Record<string, unknown> {
   const result: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(obj)) {
-    if (!SYSTEM_FIELD_PREFIXES.has(key)) {
+    if (key !== 'id' && !SYSTEM_FIELD_PREFIXES.has(key)) {
       result[key] = value;
     }
   }
@@ -401,7 +403,8 @@ export class ActionExecutor {
                       // Undo link deletion by recreating from beforeStates snapshot
                       const before = beforeStates.get(`link:${affected.type}:${affected.id}`);
                       if (before && before['_fromId'] && before['_toId']) {
-                        const { _fromId, _toId, _type, _id, _tenantId, _version, _createdAt, _updatedAt, _deletedAt, _fromType, _toType, ...props } = before;
+                        // `id` is the link's auto-populated key; createLink assigns a fresh one.
+                        const { _fromId, _toId, _type, _id, _tenantId, _version, _createdAt, _updatedAt, _deletedAt, _fromType, _toType, id: _linkId, ...props } = before;
                         await compensatingTxn.createLink(
                           affected.type,
                           _fromId as string,

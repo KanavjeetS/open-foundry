@@ -1884,6 +1884,60 @@ effects:
       const after = await storage.getObject(REQ_CTX, 'Patient', patient._id);
       expect(after?.['status']).toBe('ACTIVE');
     });
+
+    it('restores an updated object without writing the id alias back', async () => {
+      // The before-state carries the `id` alias of `_id`. Postgres object tables
+      // have no `id` column (the key is `_id`), so writing it back fails with
+      // 42703 and the committed change stays. Model that here: the transaction
+      // rejects any `id` property, as the Postgres provider does.
+      const realBegin = storage.beginTransaction.bind(storage);
+      vi.spyOn(storage, 'beginTransaction').mockImplementation(async (ctx) => {
+        const txn = await realBegin(ctx);
+        const realUpdate = txn.updateObject.bind(txn);
+        txn.updateObject = (type, id, props, expectedVersion) => {
+          if ('id' in props) {
+            return Promise.reject(new Error(`column "id" of relation "${type}" does not exist`));
+          }
+          return realUpdate(type, id, props, expectedVersion);
+        };
+        return txn;
+      });
+
+      const before = await storage.getObject(REQ_CTX, 'Patient', patient._id);
+      const failingSideEffectHandler: SideEffectHandler = {
+        async execute() {
+          return { success: false, error: 'downstream broker unavailable' };
+        },
+      };
+      const rollbackExecutor = new ActionExecutor({
+        storage,
+        security: createAllowAllSecurity(),
+        cel: createMockCelEvaluator(),
+        auditWriter,
+        sideEffectHandler: failingSideEffectHandler,
+      });
+
+      const { manifest } = parseActionManifest(ADMIT_PATIENT_ROLLBACK_YAML);
+      const result = await rollbackExecutor.execute(
+        manifest!,
+        { patient: patient._id, ward: ward._id, consultant: consultant._id, bed: null, reason: 'Test' },
+        ACTOR,
+        ACTION_CTX,
+        NHS_SCHEMA,
+      );
+
+      expect(result.success).toBe(false);
+      expect(result.errors?.[0]?.message).toContain('Compensating transaction');
+
+      // The compensation succeeded: every restored value equals its before value.
+      const after = await storage.getObject(REQ_CTX, 'Patient', patient._id);
+      expect(after?.['status']).toBe(before?.['status']);
+      expect(after?.['status']).toBe('WAITING');
+      expect(after?.['name']).toBe(before?.['name']);
+      expect(after?.['currentWard']).toBe(before?.['currentWard']);
+
+      vi.restoreAllMocks();
+    });
   });
 
   // -------------------------------------------------------------------------
